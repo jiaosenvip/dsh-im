@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "消息",
+    "description": "把微信和企业微信接入 DSH：在聊天里直接与 agent 对话；侧栏「消息」页可扫码登录、填企微凭据、设默认模型，页内附完整聊天命令。",
+    "detail": "docs/DETAIL.md"
+  }
+}

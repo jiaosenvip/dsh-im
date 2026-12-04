@@ -1,0 +1,17 @@
+node_modules/
+dist/
+*.log
+
+# 本地备份与临时文件
+*.bak
+*.bak-*
+*.orig
+*.rej
+*~
+.DS_Store
+Thumbs.db
+
+# 本地配置/凭据（正常不会出现在仓库里，兜底）
+.env
+.env.*
+config.local.*

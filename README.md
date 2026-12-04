@@ -1,0 +1,136 @@
+# dsh-im
+
+把**微信**和**企业微信**接入 DeepSeek Harness 的精简插件：在微信或企微里发消息，由当前 DSH agent 处理，回复再发回聊天。
+
+零构建产物，只用两个运行时依赖（`@wecom/aibot-node-sdk`、`qrcode`）。
+
+## 工作原理
+
+| 通道 | 连接方式 | 需要的凭据 |
+|---|---|---|
+| 微信 | 腾讯 iLink bot（`ilinkai.weixin.qq.com`）HTTPS 长轮询，出站即可，无需公网 | 扫码后得到的 `bot_token` |
+| 企业微信 | 智能机器人长连接（`wss://openws.work.weixin.qq.com`），出站即可；长任务先开**流式进度气泡**，最终回复走**主动推送**（`aibot_send_msg`），不受被动回复的时间窗限制 | 后台机器人 ID + `secret` |
+
+## 企业微信为什么没有扫码登录
+
+微信通道能做成扫码登录，是因为 iLink bot 的授权协议本身就是「手机扫码确认 → 服务端下发 `bot_token`」；企业微信智能机器人则是**服务端凭据**模式：`botId` 与 `secret` 由企业管理员在管理后台创建机器人时直接生成，企业微信官方没有提供「扫码换取机器人凭据」的接口（企微的扫码登录 OAuth 面向第三方网站的用户身份验证，拿不到机器人 secret），所以企微通道做不了微信式的扫码登录——这是协议决定的，不是插件功能缺失。
+
+作为补偿，配置页的企微卡提供：获取凭据的三步向导（在工作台的「智能机器人」里创建机器人）、保存后实时轮询连接结果——绿点「已连接」、红点显示失败原因、橙点连接中（约 30 秒内出结果），凭据填错能立刻看到。
+
+每个 IM 聊天对应一个 DSH 会话（首次消息时创建，之后复用）；回复通过 `session/event` 事件收集。
+新会话通过宿主的 `session.create` 带 `workspaceId` 创建，所以和界面新建的会话一样归在配置 `cwd` 对应的工作区，而不是「未分组」。
+回复默认不带前缀图标（需要时在配置里设 `messageIcon: true`，会加 🟢 微信 / 🔵 企业微信）。
+渠道图标写在**会话标题里**（`🟢 问候` / `🔵 …`）：侧栏行内左侧那个 16px 格会被运行转圈、完成/未读标记占用，所以改用标题前缀，永远不被覆盖。
+插件在每轮回复结束后、/s 关联时、每次加载时、以及之后每 60 秒给已登记会话补齐前缀（已有 🟢/🔵 就跳过；会话正忙改不了会等下一轮重试）；配置 `titleIcon: false` 可关。
+聊天与会话的绑定写在 `~/.dsh/integrations/dsh-im/sessions.json`，插件重载后继续复用同一个会话，图标也随之保留。
+对话正在运行时发消息，按 DSH 自己的「忙碌时回车」设置决定**插话**还是**排队**（`busyMode: follow`，默认跟随 `ui-conversation.busyEnter`）。
+`/new` 创建会话后，插件会让 AI 自动回一句确认语（配置 `newSessionGreeting: false` 可关）。
+这既让微信里马上有反馈，也让会话真正跑过一轮，避免 DSH 的「新建会话」把它当成可复用的空白会话（`isBlank` 只认有没有 `turn/start`）。
+新会话的标题直接固定为「新会话」（按 `titleIcon` 加 🟢/🔵 前缀），不会被问候消息带成「（系统自动消息…」这类自动标题；用户来源的标题会钉住会话，DSH 之后不再自动改写。
+插件每 15 秒重读一次配置，启停通道不需要重启 DSH；改代码才需要重启（或等一次 profile 重组把插件替换掉）。
+
+## 正在输入 / 进度气泡
+
+**微信**：收到消息后立刻显示「对方正在输入」，长任务期间每 4 秒续一次，回复发出后取消（iLink 的 `getconfig` 拿 `typing_ticket` + `sendtyping` 1/2）。配置 `typingIndicator: false` 可关。
+
+**企业微信**：机器人协议没有输入状态，改用**流式进度气泡**——处理超过 400ms 就先回一个 `⏳ 正在处理…（已 N 秒）` 的气泡，之后每 `progressIntervalSec` 秒（默认 20）原地刷新成「已 N 分钟」，任务结束用最终回复把这个气泡收尾（`finish=true`）。命令这类秒回的不会闪气泡。
+配置 `progressBubble: false` 可关；`progressIntervalSec` 调刷新间隔（最小 5 秒）。气泡刷新失败（流式窗口过期/断连）会自动退回主动推送，最终回复不会丢。
+
+## 发送失败兜底
+
+微信主动消息有配额，`-2` 是服务端明确拒绝。最终回复第一次被拒时会去掉过期的 `context_token` 再发一次主动消息，仍被拒则按 2 秒、8 秒退避重试；仍然发不出去的内容写入 `~/.dsh/integrations/dsh-im/pending-sends.json`（最多 20 条、12 小时内有效），下次这个聊天收到消息时自动补投。补投同样失败会留到下一条消息，不会静默丢掉。
+
+## 聊天命令
+
+| 命令 | 作用 |
+|---|---|
+| `/help` | 列出可用命令 |
+| `/status` | 通道、会话、运行状态、模型、上下文占用、累计 token、工作区、Preset、忙碌发送方式 |
+| `/models` | 列出宿主的可用模型（★ 标当前） |
+| `/models <序号>` 或 `/models <provider/model>` | 切换当前会话的模型 |
+| `/history` | 会话总结：状态（是否在跑、排队几条）、消息统计、近期话题、最近回复 |
+| `/sessions` 或 `/s` | 列出所有会话（序号、标题、id、更新时间、是否运行） |
+| `/s <序号>` 或 `/sessions <序号>` | 把这个聊天关联到列表里对应会话（立刻补标题图标） |
+| `/new`（`/reset` 同义） | 立刻新开一个会话并重新绑定，标题默认是「新会话」；随后 AI 自动回一句确认语（`newSessionGreeting: false` 可关） |
+| `/new <标题>` | 同上，但把会话标题设成后面这段文字，例如 `/new 历史研究` → 标题「历史研究」（微信/企微渠道仍按 `titleIcon` 加 🟢/🔵 前缀） |
+
+## 通道默认模型
+
+两个通道可以各配一个默认模型，只对**之后新建的会话**生效（已有会话不覆盖，想换用聊天里的 `/models`）：
+
+- `weixin.model` / `wecom.model`，支持 `"provider/model"` 字符串，或 `{ "provider": "...", "model": "...", "reasoningEffort": "..." }`；
+- 配置页每个通道卡片下有「默认模型」下拉，选完点「保存模型」；
+- 命令行：`node bin/cli.mjs set-model weixin deepseek/deepseek-flash`（`off` 恢复沿用 DSH 默认）。
+
+## 安装
+
+以本地目录安装（`file:` 依赖），装完重启一次 DSH：
+
+```powershell
+dsh plugin --profile desktop add "file:<插件目录>"
+```
+
+- 依赖 `@wecom/aibot-node-sdk`、`qrcode` 从当前 npm 源安装。
+- 装完在「插件」页确认 `dsh-im` 已启用；改代码需要重启 DSH，改配置不需要（插件每 15 秒重读）。
+- 开发时可以不走安装：把文件同步到 `<profile>\node_modules\dsh-im`（保留 node_modules），再重载插件。
+
+## 配置
+
+两种方式，保存后每 15 秒内自动生效，不需要重启 DSH。
+
+### 配置页
+
+侧栏「消息」：微信扫码登录 + 企业微信 Bot ID/Secret 表单；两张卡片各带「默认模型」下拉（只对新建会话生效）。页面通过 `POST /plugins/dsh-im/api` 调用宿主（`state`、`weixin.qr`、`weixin.poll`、`weixin.verify`、`weixin.disable`、`wecom.save`、`wecom.disable`、`models`、`channel.model`）。
+
+### 命令行
+
+在插件目录运行：
+
+```powershell
+node bin/cli.mjs status                    # 查看配置（凭据脱敏）
+node bin/cli.mjs login-weixin              # 扫码登录微信
+node bin/cli.mjs set-wecom <botId> <secret>
+node bin/cli.mjs set-model weixin deepseek/deepseek-flash
+node bin/cli.mjs set-model wecom off
+node bin/cli.mjs set-workspace C:\path\to\workspace
+node bin/cli.mjs set-preset <preset>
+node bin/cli.mjs enable weixin
+node bin/cli.mjs disable wecom
+```
+
+插件安装后 `<profile>\node_modules\.bin` 下有 `dsh-im`，PATH 命中时可直接用 `dsh-im status`。
+
+全部配置在 `~/.dsh/integrations/dsh-im/config.json`（0600）。字段说明见 [docs/DETAIL.md](docs/DETAIL.md)；配置文件损坏时会自动改名为 `config.json.corrupt-<时间戳>` 并从默认值继续。
+
+## 代码结构
+
+```
+src/plugin.mjs            插件入口：配置、通道启停、命令分发、回复图标与补发
+src/session.mjs           聊天 -> DSH 会话映射、prompt/state/投影、模型切换、会话列表
+src/api.mjs               配置页接口（POST /plugins/dsh-im/api）
+src/config.mjs            配置与 sessions.json 读写、模型/忙碌模式解析
+src/channels/weixin.mjs   微信 iLink：扫码、长轮询、文本/文件发送
+src/channels/wecom.mjs    企业微信：长连接、流式进度气泡、主动推送降级
+client/client.js          浏览器侧：侧栏入口 + 配置页（含聊天命令列表）
+bin/cli.mjs               命令行（status / login-weixin / set-* / enable / disable）
+test/check.mjs            零依赖自检（客户端契约、命令解析、状态助手、配置与路由）
+```
+## 自检
+
+```powershell
+node test/check.mjs
+```
+
+插件每次真正加载都会往 `~/.dsh/integrations/dsh-im/host-events.jsonl` 追加 apply + 模型目录自检结果，用来判断宿主侧是否已换成新代码。
+
+## 已知限制
+
+- 一个 DSH 会话只记录最后绑定它的聊天；两个聊天用 `/s` 指向同一会话时，重载后只有最后那个聊天恢复绑定。
+- 入站只处理文字（语音用平台侧转写文本）；图片、文件暂不转发。出站支持文件（`/file <路径>` 或回复里独占一行的 `[[file:路径]]`），单文件上限 50MB；行内示例、代码块与占位符不会触发发送。
+- 出站文件默认只允许**工作区目录**（`config.json` 的 `cwd`）内的文件；桌面等常用归档目录可用 `extraSendDirs` 追加（绝对路径数组），例如 `"extraSendDirs": ["C:\\Users\\<用户名>\\Downloads"]`。该项只放宽「能否发送」，不会改变会话工作目录。
+- 微信仅单聊；微信 token 失效（`-14`）需要重新扫码，配置页会提示「令牌已失效」。
+- 企业微信群聊只在被 @ 时投递；@ 前缀按显示名剥离，显示名含空格时可能剥不干净。
+- 微信按聊天串行处理：一条长任务运行期间，同一聊天的消息会排队等它结束（其他聊天不受影响）。
+- 微信长轮询游标在进程内复用（换 token、断线重连不再从空开始）；DSH 重启后游标从空开始，若服务端重放历史消息，仍可能出现重复回复（待确认 iLink 语义）。
+- 模型异常自动切换只覆盖「没开始处理」与「快速异常结束」；跑一半卡死仍由 `replyTimeoutMs` 占位 + 补发兜底。
+- 插件热重载/重启会中断正在等待的轮次：新实例启动后按 `pending-turns.json` 接管最近 6 小时内未送达的轮次，等它在会话里跑完再补发最后一条回复（没有可补发内容时提示重发）；网关调用另加硬超时，避免切换模型时无限挂起。

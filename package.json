@@ -1,0 +1,70 @@
+{
+  "name": "dsh-im",
+  "version": "0.10.9",
+  "private": true,
+  "type": "module",
+  "description": "把微信和企业微信接入 DSH：在聊天里直接与 agent 对话，配置页支持扫码登录、凭据与默认模型。",
+  "keywords": [
+    "deepseek-harness",
+    "dsh-plugin",
+    "im",
+    "weixin",
+    "wecom"
+  ],
+  "license": "MIT",
+  "scripts": {
+    "test": "node test/check.mjs"
+  },
+  "bin": {
+    "dsh-im": "bin/cli.mjs"
+  },
+  "main": "./src/plugin.mjs",
+  "exports": {
+    ".": "./src/plugin.mjs",
+    "./client": "./client/client.js",
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json"
+  },
+  "files": [
+    "src",
+    "client",
+    "bin",
+    "cordis.patch.yml",
+    "locale",
+    "docs",
+    "test",
+    "README.md"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "compatibility": {
+      "dsh": "0.2.3-alpha.2",
+      "dshReleases": {
+        "0.2.3-alpha.1": "compatible",
+        "0.2.3-alpha.2": "compatible",
+        "0.2.3-alpha.3": "compatible"
+      },
+      "profiles": [
+        "desktop",
+        "web"
+      ]
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-layout"
+      ]
+    }
+  },
+  "engines": {
+    "node": ">=22.19",
+    "dsh": "^0.2.3-alpha.2"
+  },
+  "dependencies": {
+    "@wecom/aibot-node-sdk": "1.0.7",
+    "qrcode": "1.5.4"
+  }
+}

@@ -1,0 +1,480 @@
+#!/usr/bin/env node
+// 零依赖自检：不启动 DSH，验证客户端包契约、命令解析、状态/图表助手与宿主 API 处理器。
+import assert from 'node:assert/strict'
+import { mkdtemp } from 'node:fs/promises'
+import { readFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import vm from 'node:vm'
+
+process.env.DSH_IM_DIR = await mkdtemp(join(tmpdir(), 'dsh-im-smoke-'))
+
+// 1. 客户端包：注册 id 必须是包名，factory 只允许 require('react')。
+let registration
+const fakeReact = {
+  createElement: (...args) => ({ args }),
+  useState: (initial) => [initial, () => {}],
+  useEffect: () => {},
+}
+const sandbox = {
+  window: { __ModuleLoader__: { load: (r) => { registration = r } } },
+  fetch: async () => ({ ok: true, json: async () => ({ ok: true, value: {} }) }),
+}
+vm.runInNewContext(readFileSync(new URL('../client/client.js', import.meta.url), 'utf8'), sandbox)
+assert.ok(registration, 'client bundle 没有调用 __ModuleLoader__.load')
+assert.equal(registration.id, 'dsh-im')
+const clientExports = registration.factory((specifier) => {
+  if (specifier === 'react') return fakeReact
+  throw new Error('客户端包不允许 require: ' + specifier)
+})
+assert.equal(typeof clientExports.apply, 'function')
+assert.deepEqual([...clientExports.inject], ['slots'])
+
+// 2. 客户端注册的槽位：左侧栏图标 + main 面板，id 必须一致。
+const registrations = []
+const fakeCtx = {
+  slots: {
+    inject: (name, register) => register(),
+    register: (options) => { registrations.push({ name: options.name, id: options.id, key: options.key, label: options.label }); return () => {} },
+  },
+}
+clientExports.apply(fakeCtx)
+const sidebar = registrations.find((r) => r.name === 'sidebar.panellist')
+const main = registrations.find((r) => r.name === 'main')
+assert.ok(sidebar && main, '缺少 sidebar.panellist 或 main 注册')
+assert.equal(sidebar.id, 'dsh-im')
+assert.equal(main.key, 'dsh-im')
+assert.equal(sidebar.label, '消息')
+// 会话行不再占 leading 槽（会被状态点覆盖），改由标题前缀承担。
+assert.equal(registrations.some((r) => r.name === 'sidebar.session.row.leading'), false)
+
+// 3. 斜杠命令解析。
+const { parseCommand, formatTokens, contextPercent, applyChannelIcon, titleWithIcon, newSessionTitle, newSessionTitleArg, eventText, oneLine, historySummary } = await import('../src/plugin.mjs')
+assert.deepEqual({ ...parseCommand('/help') }, { name: 'help', args: '' })
+assert.deepEqual({ ...parseCommand('  /NEW ') }, { name: 'new', args: '' })
+assert.deepEqual({ ...parseCommand('/status  看看') }, { name: 'status', args: '看看' })
+assert.deepEqual({ ...parseCommand('/models 2') }, { name: 'models', args: '2' })
+assert.deepEqual({ ...parseCommand('/s') }, { name: 's', args: '' })
+assert.deepEqual({ ...parseCommand('/s 3') }, { name: 's', args: '3' })
+assert.deepEqual({ ...parseCommand('/sessions 2') }, { name: 'sessions', args: '2' })
+assert.deepEqual({ ...parseCommand('/history') }, { name: 'history', args: '' })
+// /new 之后标题固定为「新会话」，带渠道图标由 titleIcon 决定。
+assert.equal(newSessionTitle('weixin', true), '🟢 新会话')
+assert.equal(newSessionTitle('wecom', true), '🔵 新会话')
+assert.equal(newSessionTitle('weixin', false), '新会话')
+// /new 带参数：参数就是标题；空白等于没带，仍用「新会话」。
+assert.equal(newSessionTitle('weixin', true, '历史研究'), '🟢 历史研究')
+assert.equal(newSessionTitle('weixin', false, '历史研究'), '历史研究')
+assert.equal(newSessionTitle('wecom', true, '  历史 研究  '), '🔵 历史 研究')
+assert.equal(newSessionTitle('weixin', true, '   '), '🟢 新会话')
+assert.equal(newSessionTitleArg('a\nb\tc'), 'a b c')
+assert.equal(newSessionTitleArg('x'.repeat(200)).length, 80)
+assert.equal(parseCommand('你好'), null)
+
+// 4. 展示助手。
+assert.equal(formatTokens(999), '999')
+assert.equal(formatTokens(12345), '12.3k')
+assert.equal(formatTokens(1_500_000), '1.5M')
+assert.equal(contextPercent({ pressureTokens: 16000, contextWindow: 32000 }), 50)
+assert.equal(contextPercent({ projectedTokens: 8000, contextWindow: 32000 }), 25)
+assert.equal(contextPercent({}), undefined)
+assert.equal(applyChannelIcon('weixin', 'hi', true), '🟢 hi')
+assert.equal(applyChannelIcon('wecom', 'hi', true), '🔵 hi')
+assert.equal(applyChannelIcon('weixin', 'hi', false), 'hi')
+assert.equal(titleWithIcon('weixin', '问候'), '🟢 问候')
+assert.equal(titleWithIcon('wecom', '  开会  '), '🔵 开会')
+assert.equal(titleWithIcon('weixin', '🟢 问候'), undefined)
+assert.equal(titleWithIcon('weixin', '🔵 x'), undefined)
+assert.equal(titleWithIcon('weixin', ''), undefined)
+assert.equal(titleWithIcon('telegram', 'x'), undefined)
+
+// 5. 历史事件取文本。
+assert.equal(eventText({ type: 'user/message', data: { content: [{ type: 'text', text: '你好' }] } }), '你好')
+assert.equal(eventText({ type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '在' }, { type: 'text', text: '的' }] } } }), '在的')
+assert.equal(eventText({ type: 'assistant/message', data: { message: { content: [{ type: 'tool_call' }] } } }), '')
+assert.equal(eventText({ type: 'turn/start', data: { turn: 1 } }), '')
+assert.equal(oneLine('  a\n\n b  '), 'a b')
+assert.equal(oneLine('x'.repeat(10), 5), 'xxxx…')
+
+// 5. 忙碌时发送模式读取 DSH 设置（profile patch 的 ui-conversation.busyEnter）。
+const { dsBusyEnter } = await import('../src/config.mjs')
+assert.ok(['queue', 'steer'].includes(dsBusyEnter()))
+
+// 5b. /history 总结视图。
+const digest = historySummary({ title: '问候', running: true, queued: 1, messages: [
+  { role: '我', text: '帮我看看天气', time: Date.parse('2026-11-26T23:40:00+08:00') },
+  { role: '助手', text: '今天晴', time: Date.parse('2026-11-26T23:41:00+08:00') },
+] })
+assert.ok(digest.includes('会话：问候'))
+assert.ok(digest.includes('状态：进行中 · 排队 1 条'))
+assert.ok(digest.includes('近期话题：帮我看看天气'))
+assert.ok(digest.includes('最近回复：今天晴'))
+assert.ok(digest.includes('进度：正在执行'))
+assert.ok(historySummary({ messages: [] }).includes('还没有对话记录'))
+
+// 6. 通道默认模型的配置解析。
+const { parseModelSpec } = await import('../src/config.mjs')
+assert.deepEqual(parseModelSpec('deepseek/deepseek-flash'), { provider: 'deepseek', model: 'deepseek-flash' })
+assert.deepEqual(parseModelSpec({ provider: 'lobsterai', model: 'deepseek-flash', reasoningEffort: 'high' }), { provider: 'lobsterai', model: 'deepseek-flash', reasoningEffort: 'high' })
+assert.equal(parseModelSpec(''), undefined)
+assert.equal(parseModelSpec('foo'), undefined)
+assert.equal(parseModelSpec({ provider: 'x' }), undefined)
+
+// 7. 企微分段：按 UTF-8 字节切，超长才切。
+const { splitUtf8, progressText, elapsedLabel, isSelfNote } = await import('../src/channels/wecom.mjs')
+assert.deepEqual(splitUtf8('hello'), ['hello'])
+// 进度气泡：随时长变成「已 N 秒 / N 分钟 / N 小时 M 分钟」。
+assert.equal(elapsedLabel(45_000), '45 秒')
+assert.equal(elapsedLabel(300_000), '5 分钟')
+assert.equal(elapsedLabel(3_700_000), '1 小时 1 分钟')
+assert.equal(progressText(300_000), '⏳ **正在处理…**（已 5 分钟）')
+assert.equal(splitUtf8('').length, 0)
+const parts = splitUtf8('界'.repeat(10), 9)
+assert.ok(parts.length > 1)
+assert.ok(parts.every((part) => Buffer.byteLength(part, 'utf8') <= 9))
+assert.equal(parts.join(''), '界'.repeat(10))
+// 机器人自己的系统文案被回推成入站消息时必须认出来丢掉，不能当成用户提问。
+assert.equal(isSelfNote('（本轮已结束）'), true)
+assert.equal(isSelfNote('  （本轮已结束）  '), true)
+assert.equal(isSelfNote('（处理出现异常，请重发一次）'), true)
+assert.equal(isSelfNote('本轮已结束'), false)
+assert.equal(isSelfNote('/new'), false)
+
+// 7. 宿主 API 处理器：state 在空配置下也能返回结构。
+const { createHandler } = await import('../src/api.mjs')
+const savedModels = []
+const handler = createHandler({
+  onChange: () => {},
+  logger: console,
+  getCatalog: async () => ({ default: { provider: 'p', model: 'm' }, groups: [{ id: 'p', name: 'P', models: [{ id: 'm', name: 'M' }] }], failures: [] }),
+  saveChannelModel: async (channel, model) => { savedModels.push({ channel, model }) },
+})
+const state = await handler('state', {})
+assert.equal(state.weixin.loggedIn, false)
+assert.equal(state.wecom.configured, false)
+
+// 7. 会话归属记录：客户端靠它画标题前的渠道图标。
+const { recordSession, loadSessions } = await import('../src/config.mjs')
+await recordSession('session-smoke-1', 'weixin:chat-1')
+assert.equal(loadSessions()['session-smoke-1'].channel, 'weixin')
+
+// 8. 模型目录与通道模型保存接口。
+const catalogValue = await handler('models', {})
+assert.equal(catalogValue.groups[0].models[0].id, 'm')
+await handler('channel.model', { channel: 'weixin', model: 'p/m' })
+assert.deepEqual(savedModels.at(-1), { channel: 'weixin', model: 'p/m' })
+
+
+// 7. 路由与客户端调用点必须一致。
+const route = readFileSync(new URL('../src/api.mjs', import.meta.url), 'utf8').match(/const ROUTE = '([^']+)'/)?.[1]
+const clientSource = readFileSync(new URL('../client/client.js', import.meta.url), 'utf8')
+assert.ok(route, '宿主缺少 ROUTE')
+assert.ok(clientSource.includes("fetch('" + route + "'"), '客户端没有调用宿主路由 ' + route)
+
+// 配置页的命令清单由 state 下发；Host 的 /help 与页面共用同一份。
+const commandState = await handler('state', {})
+for (const command of ['/help', '/status', '/history', '/sessions', '/new', '/models', '/file ', '/restart']) {
+  assert.ok(commandState.commands.some((item) => item.cmd.startsWith(command)), '缺少命令 ' + command)
+}
+assert.ok(clientSource.includes('value?.commands'), '配置页没有使用 state.commands')
+
+// 9. 回归：慢启动只能「提示」，不能结算等待者、更不能重发消息。
+//    历史 bug 一：collectReply 返回的 promise 上漏挂 finishIfUnstarted，
+//      120 秒后定时器回调抛 TypeError，整个 Host 进程 exit 1。
+//    历史 bug 二：它把 prompt 已提交成功的那一轮判死，上层再 ask 一次，
+//      会话里出现两条相同的用户消息，原轮次的回复被丢弃。
+const { createHarness } = await import('../src/session.mjs')
+const calls = []
+const fakeGateway = {
+  invoke: async ({ method, args }) => {
+    calls.push(method)
+    const request = args?.request ?? {}
+    if (method === 'create') return { sessionId: 'session-timeout-smoke' }
+    if (method === 'state') return { running: false }
+    if (method === 'prompt') return { ok: true, request }
+    if (method === 'events') return { records: [] }
+    return {}
+  },
+}
+const silent = { info() {}, warn() {}, error() {} }
+const timeoutHarness = createHarness(
+  { typertGateway: fakeGateway, connection: { createPeer: () => ({ dispose() {} }) } },
+  { logger: silent, resolveFailoverStartTimeout: () => 40, minStartTimeoutMs: 40, resolveReplyTimeout: () => 400 },
+)
+let slowStarts = 0
+const slowResult = await timeoutHarness.ask({
+  chatKey: 'weixin:timeout-smoke',
+  text: '你好',
+  onSlowStart: () => { slowStarts += 1 },
+})
+assert.equal(slowStarts, 1, '慢启动没有提示，或提示了不止一次')
+assert.equal(slowResult.reason, 'timeout', '慢启动后应继续等，最终以 timeout 收尾')
+assert.equal(calls.filter((name) => name === 'prompt').length, 1, '慢启动后消息被重发，会话里会出现两条相同的用户消息')
+
+// 9b. 回归：会话正在运行时插话，不算「没开始处理」，不能走模型切换。
+//     历史上这种情况会在 120 秒后被判成 start-timeout，先崩溃、修复后又连切 10 个模型。
+const busyCalls = []
+const busyGateway = {
+  invoke: async ({ method, args }) => {
+    busyCalls.push(method)
+    const request = args?.request ?? {}
+    if (method === 'create') return { sessionId: 'session-busy-smoke' }
+    if (method === 'state') return { running: true }
+    if (method === 'prompt') return { ok: true, request }
+    if (method === 'events') return { records: [] }
+    return {}
+  },
+}
+const busyHarness = createHarness(
+  { typertGateway: busyGateway, connection: { createPeer: () => ({ dispose() {} }) } },
+  { logger: silent, resolveFailoverStartTimeout: () => 40, minStartTimeoutMs: 40, resolveReplyTimeout: () => 600 },
+)
+let busySlow = 0
+const busyResult = await busyHarness.ask({ chatKey: 'weixin:busy-smoke', text: '在吗', onSlowStart: () => { busySlow += 1 } })
+assert.equal(busySlow, 0, '会话运行中插话不该触发慢启动提示——那种情况根本不会有新一轮 turn/start')
+assert.equal(busyResult.reason, 'timeout', '会话运行中插话应交给回复超时机制')
+assert.ok(busyCalls.includes('prompt'), '运行中插话没有送进会话')
+
+// 10. 回归：微信文本切分不能切坏 emoji（UTF-16 下标切分会把代理对劈成两个 U+FFFD）。
+const { splitText } = await import('../src/channels/weixin.mjs')
+const emojiHeavy = 'a'.repeat(1799) + '😀' + 'b'.repeat(10)
+const emojiChunks = splitText(emojiHeavy)
+assert.equal(emojiChunks.join(''), emojiHeavy, '切分后拼不回原文，说明丢字了')
+// join('') 会把两个孤立代理重新拼回一个字符，看不出问题；必须逐片检查。
+assert.ok(emojiChunks.every((chunk) => !/[\uD800-\uDBFF]$|^[\uDC00-\uDFFF]/.test(chunk)), '切点落在代理对中间，每片各自发出去会变成乱码')
+assert.ok(!emojiChunks.some((chunk) => chunk.includes('\uFFFD')), '切出了 U+FFFD 替换字符')
+assert.ok(emojiChunks.every((chunk) => Array.from(chunk).length <= 1800), '分片超长')
+
+// 11. 回归：企微分片必须 O(n) 且不切断代理对，同时在字节上限内。
+const { splitUtf8: splitBytes } = await import('../src/channels/wecom.mjs')
+const longText = '中文abc😀'.repeat(4000)
+const byteChunks = splitBytes(longText, 1000)
+assert.equal(byteChunks.join(''), longText, '企微切分丢字')
+assert.ok(byteChunks.every((chunk) => Buffer.byteLength(chunk, 'utf8') <= 1000), '企微分片超过字节上限')
+assert.ok(byteChunks.every((chunk) => !chunk.includes('\uFFFD')), '企微切出了替换字符')
+
+// 12. 回归：会话记录淘汰必须按「最后活动时间」，不能按对象键的插入顺序。
+const { recordSession: recordAgain, loadSessions: loadAgain } = await import('../src/config.mjs')
+await recordAgain('session-old-but-active', 'weixin:chat-active')
+for (let i = 0; i < 210; i += 1) await recordAgain('session-filler-' + i, 'weixin:chat-' + i)
+await recordAgain('session-old-but-active', 'weixin:chat-active')
+assert.ok(loadAgain()['session-old-but-active'], '一直在用的绑定被当成最老的淘汰掉了')
+
+// 13. 回归：插件重载会释放旧 peer，在途请求报「Peer has been disposed」。
+//     这种情况必须重建 peer 重试，不能当成用户可见的「处理失败」。
+let peerSerial = 0
+const disposedPeers = new Set()
+const reconnectGateway = {
+  invoke: async ({ method, args, peer }) => {
+    if (!peer || disposedPeers.has(peer.id)) {
+      const error = new Error('typert gateway: session/' + method + ': the calling Peer has been disposed')
+      throw error
+    }
+    const request = args?.request ?? {}
+    if (method === 'create') return { sessionId: 'session-reconnect-smoke' }
+    if (method === 'state') return { running: false }
+    if (method === 'prompt') {
+      // 第一次调用时模拟「上游刚好在这一刻释放了 peer」。
+      if (!reconnectGateway.__killed) { reconnectGateway.__killed = true; disposedPeers.add(peer.id) }
+      return { ok: true, request }
+    }
+    if (method === 'events') return { records: [] }
+    return {}
+  },
+}
+const reconnectHarness = createHarness(
+  {
+    typertGateway: reconnectGateway,
+    connection: { createPeer: () => ({ id: ++peerSerial, dispose() { disposedPeers.add(this.id) } }) },
+  },
+  { logger: silent, resolveReplyTimeout: () => 400, minStartTimeoutMs: 10_000 },
+)
+const reconnectResult = await reconnectHarness.ask({ chatKey: 'weixin:reconnect-smoke', text: '还在吗' })
+assert.equal(reconnectResult.reason, 'timeout', 'peer 失效后没能自愈，整条消息被判成失败')
+
+// 14. 回归：慢启动定时器必须随 ask 一起收掉。
+//     否则它会挂满 120 秒：既拖着事件循环，又会在用户早已收到回复之后
+//     突然补一条「这一轮还没开始跑」的假提示。
+const leakGateway = {
+  invoke: async ({ method, args }) => {
+    if (method === 'create') return { sessionId: 'session-leak-smoke' }
+    if (method === 'state') return { running: false }
+    if (method === 'prompt') return { ok: true, request: args?.request ?? {} }
+    if (method === 'events') return { records: [] }
+    return {}
+  },
+}
+const leakHarness = createHarness(
+  { typertGateway: leakGateway, connection: { createPeer: () => ({ dispose() {} }) } },
+  // 回复 200 毫秒就收尾，慢启动阈值设在 400 毫秒：若定时器没被清掉，
+  // 它会在 ask 已经返回之后才响，正好能被下面的等待窗口抓到。
+  // 慢启动阈值的实际取值是 max(minStartTimeoutMs, resolveFailoverStartTimeout())，两个都要压小。
+  { logger: silent, resolveReplyTimeout: () => 200, minStartTimeoutMs: 400, resolveFailoverStartTimeout: () => 400 },
+)
+let leakedSlowStart = 0
+await leakHarness.ask({ chatKey: 'weixin:leak-smoke', text: '在吗', onSlowStart: () => { leakedSlowStart += 1 } })
+await new Promise((resolve) => setTimeout(resolve, 500))
+assert.equal(leakedSlowStart, 0, 'ask 早已返回，慢启动定时器却还在，会给用户补发一条假提示')
+
+console.log('ok  route=' + route + ' slots=' + registrations.map((r) => r.name).join(',') + ' busy=' + dsBusyEnter())
+
+
+// 10. 文件投递路径校验：工作区 + extraSendDirs 都应放行，工作区外的其它目录应拦截。
+{
+  const pluginSource = readFileSync(new URL('../src/plugin.mjs', import.meta.url), 'utf8')
+  assert.ok(pluginSource.includes('extraSendDirs'), 'plugin.mjs 未处理 extraSendDirs')
+  assert.ok(pluginSource.includes('allowedRoots'), 'plugin.mjs 未构造 allowedRoots')
+  // 旧的单根校验必须已经不存在，否则额外目录不会生效
+  assert.ok(!pluginSource.includes("if (!insidePath(root, filePath))"), '仍只按工作区校验，extraSendDirs 不生效')
+
+  const configSource = readFileSync(new URL('../src/config.mjs', import.meta.url), 'utf8')
+  assert.ok(configSource.includes('extraSendDirs'), 'config.mjs 未声明 extraSendDirs 默认项')
+
+  // 用与插件一致的判定逻辑做一遍行为验证
+  const { resolve, sep } = await import('node:path')
+  const insidePath = (base, target) => target === base || target.startsWith(base.endsWith(sep) ? base : base + sep)
+  const allowed = (roots, file) => roots.some((base) => insidePath(resolve(base), resolve(file)))
+
+  const ws = 'C:\\work\\my-workspace'
+  const desktop = 'C:\\archive\\desktop'
+  assert.equal(allowed([ws], ws + '\\a.md'), true, '工作区内文件应放行')
+  assert.equal(allowed([ws], desktop + '\\a.md'), false, '工作区外文件应被拦截')
+  assert.equal(allowed([ws, desktop], desktop + '\\a.md'), true, '配置 extraSendDirs 后应放行')
+  // 前缀相同但不在目录内：'...\\my-workspaceX' 不应被当成工作区内的文件
+  assert.equal(allowed([ws], ws + 'X\\a.md'), false, '目录前缀相同但不在目录内时不应放行')
+  assert.equal(allowed([ws, desktop], 'C:\\protected\\a.md'), false, '系统目录不应被放行')
+}
+
+// 11. file 标记解析：只认独占一行的真实路径，语法示例与占位符一律忽略。
+{
+  const { extractFileMarkers } = await import('../src/filemarks.mjs')
+  // 用拼接拼出标记，避免本文件里出现会被误认的完整标记。
+  const marker = (p) => '[[' + 'file:' + p + ']]'
+  const real = marker('今日新闻简报_2026-12-01.md')
+
+  const out1 = extractFileMarkers('正文一\n\n' + real + '\n\n正文二')
+  assert.deepEqual(out1.targets, ['今日新闻简报_2026-12-01.md'], '独占一行的真实路径应被识别')
+  assert.equal(out1.content, '正文一\n\n正文二', '标记行应从正文中移除')
+
+  // 行内说明：这正是 2026-12-01 线上事故的形态，绝不能再被当成指令。
+  const inline = '要在末尾写 ' + marker('<绝对路径>') + ' 才会发文件'
+  const out2 = extractFileMarkers(inline)
+  assert.deepEqual(out2.targets, [], '行内的语法示例不应触发发送')
+  assert.equal(out2.content, inline, '示例文字应原样保留')
+
+  const out3 = extractFileMarkers(marker('<绝对路径>'))
+  assert.deepEqual(out3.targets, [], '独占一行的占位符也不应触发发送')
+  assert.equal(out3.content, marker('<绝对路径>'))
+
+  const out3b = extractFileMarkers(marker('$HOME/a.md'))
+  assert.deepEqual(out3b.targets, [], '含 $ 的占位符不应触发发送')
+
+  const fenced = '\u0060\u0060\u0060\n' + real + '\n\u0060\u0060\u0060'
+  const out4 = extractFileMarkers(fenced)
+  assert.deepEqual(out4.targets, [], '代码块里的标记不应触发发送')
+  assert.equal(out4.content, fenced, '代码块内容应原样保留')
+
+  const out5 = extractFileMarkers('- ' + real)
+  assert.deepEqual(out5.targets, ['今日新闻简报_2026-12-01.md'], '列表项形式的标记应被识别')
+
+  const out6 = extractFileMarkers(real + '\n' + real)
+  assert.deepEqual(out6.targets, ['今日新闻简报_2026-12-01.md'], '同一文件重复标记只发一次')
+  assert.equal(out6.content, '')
+
+  const quoted = '\u0060' + real + '\u0060'
+  const out7 = extractFileMarkers(quoted)
+  assert.deepEqual(out7.targets, [], '反引号包裹的整行示例不应触发发送')
+
+  // 插件必须使用这个解析器，而不是旧的全文正则。
+  const pluginSource = readFileSync(new URL('../src/plugin.mjs', import.meta.url), 'utf8')
+  assert.ok(pluginSource.includes('extractFileMarkers'), 'plugin.mjs 未使用 extractFileMarkers')
+  assert.ok(!pluginSource.includes('file:([^'), 'plugin.mjs 仍保留旧的全文正则提取')
+}
+
+// 12. 插件热重载接管：待回复记录落盘、去重、清理，以及补发内容的挑选。
+{
+  const { markPendingTurn, loadPendingTurns, clearPendingTurn, pickRecoveredReply } = await import('../src/plugin.mjs')
+  markPendingTurn({ chatKey: 'weixin:pending-1', channel: 'weixin' })
+  markPendingTurn({ chatKey: 'weixin:pending-1', channel: 'weixin' })
+  const tracked = loadPendingTurns().filter((item) => item.chatKey === 'weixin:pending-1')
+  assert.equal(tracked.length, 1, '同一聊天只应保留一条待回复记录')
+  assert.equal(tracked[0].channel, 'weixin')
+  assert.ok(Number.isFinite(Date.parse(tracked[0].at)), '待回复记录必须带可解析的时间')
+  clearPendingTurn('weixin:pending-1')
+  assert.equal(loadPendingTurns().some((item) => item.chatKey === 'weixin:pending-1'), false, '清理后不应再残留')
+
+  // 只补发「本轮开始之后」的最后一条助手回复；之前的旧回复不能被当成这次的结果。
+  const since = Date.parse('2026-12-01T05:53:56.000Z')
+  const reply = (time, text) => ({ event: { type: 'assistant/message', time, data: { message: { content: [{ type: 'text', text }] } } } })
+  const records = [reply(since - 1000, '上一轮的旧回复'), reply(since + 1000, '本轮回复'), reply(since + 2000, '')]
+  assert.equal(pickRecoveredReply(records, since), '本轮回复')
+  assert.equal(pickRecoveredReply([], since), '')
+  assert.equal(pickRecoveredReply(records, Date.parse('2026-12-02T00:00:00.000Z')), '', '晚于所有回复的时间点不应补发')
+
+  const pluginSource = readFileSync(new URL('../src/plugin.mjs', import.meta.url), 'utf8')
+  assert.ok(pluginSource.includes('recoverPendingTurns'), 'plugin.mjs 缺少热重载接管逻辑')
+  const sessionSource = readFileSync(new URL('../src/session.mjs', import.meta.url), 'utf8')
+  assert.ok(sessionSource.includes("'网关 ' + method"), '网关调用缺少硬超时兜底')
+}
+
+// 13. /new 问候：必须真的开一轮（turn/start），且普通消息要等问候结束再提交。
+//     DSH 的 createSession 会复用「没有 turn/start」的空白会话（isBlank），
+//     微信 /new 之后不说话，会话就可能被电脑端「新建会话」复用。问候至少跑一轮可以避免。
+{
+  const handlers = []
+  const prompts = []
+  const emit = (event) => { for (const fn of handlers) fn({ id: 'session-greet-smoke' }, event) }
+  const greetGateway = {
+    invoke: async ({ method, args }) => {
+      if (method === 'create') return { sessionId: 'session-greet-smoke' }
+      if (method === 'state') return { running: false }
+      if (method === 'prompt') {
+        const request = args?.request ?? {}
+        const text = (request.content ?? []).filter((part) => part && part.type === 'text').map((part) => part.text).join('')
+        prompts.push(text)
+        const isGreeting = prompts.length === 1
+        // 宿主异步开一轮：turn/start -> assistant/message -> turn/end。
+        setTimeout(() => {
+          emit({ type: 'turn/start', data: { turn: prompts.length } })
+          setTimeout(() => {
+            emit({ type: 'assistant/message', data: { message: { content: [{ type: 'text', text: isGreeting ? '新会话已就绪，请说需求。' : '用户回复' }] } } })
+            emit({ type: 'turn/end', data: { reason: 'end' } })
+          }, 5)
+        }, 5)
+        return { ok: true }
+      }
+      if (method === 'events') return { records: [] }
+      return {}
+    },
+  }
+  const greetCtx = {
+    typertGateway: greetGateway,
+    connection: { createPeer: () => ({ dispose() {} }) },
+    on: (name, fn) => { if (name === 'session/event') handlers.push(fn) },
+  }
+  const greetHarness = createHarness(greetCtx, {
+    logger: silent,
+    resolveReplyTimeout: () => 1000,
+    resolveGreetingTimeout: () => 1500,
+  })
+  const greeting = greetHarness.greet('weixin:greet-smoke', '（系统问候）')
+  const userAsk = greetHarness.ask({ chatKey: 'weixin:greet-smoke', text: '用户消息' })
+  const greetResult = await greeting
+  assert.equal(greetResult.text, '新会话已就绪，请说需求。', '问候没有拿到 AI 回复')
+  assert.equal(prompts[0], '（系统问候）', '问候不是第一条提交的消息')
+  const userResult = await userAsk
+  assert.equal(userResult.text, '用户回复', '用户消息没有等到自己的回复')
+  assert.equal(prompts[1], '用户消息', '用户消息在问候结束前就提交了，两个等待者会抢同一轮 turn/start')
+  assert.equal(prompts.length, 2, '问候或用户消息被重复提交')
+
+  // 默认开启：用户没有改配置时 /new 也应该自动问候。
+  const { loadConfig } = await import('../src/config.mjs')
+  const defaultConfig = await loadConfig()
+  assert.equal(defaultConfig.newSessionGreeting, true, 'newSessionGreeting 默认应为 true')
+
+  const pluginSource = readFileSync(new URL('../src/plugin.mjs', import.meta.url), 'utf8')
+  assert.ok(pluginSource.includes('new-session-greeted'), 'plugin.mjs 没有记录问候成功的事件')
+  assert.ok(pluginSource.includes('GREETING_PROMPT'), 'plugin.mjs 没有发起 /new 问候')
+  assert.ok(pluginSource.includes('new-session-title'), 'plugin.mjs 没有在 /new 后固定「新会话」标题')
+  assert.ok(pluginSource.includes('fix-greeting-title'), 'plugin.mjs 没有清理旧问候留下的别扭标题')
+}

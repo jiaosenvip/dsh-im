@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Messages",
+    "description": "Connect WeChat and WeCom to DSH so you can talk to the agent from either messenger; sign in, enter WeCom credentials and pick default models from the sidebar Messages panel, which also lists every chat command.",
+    "detail": "docs/DETAIL.md"
+  }
+}
