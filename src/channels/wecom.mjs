@@ -159,6 +159,8 @@ export function start({ botId, secret, onMessage, logger, onEvent, progress = tr
     onEvent?.({ event: 'wecom-incoming', chat: 'wecom:' + chatId, chars: text.length })
 
     const startedAt = Date.now()
+    // 当前聊天是否已有任务在跑：有则本条普通消息按引导（steer）提交，不再排队。
+    const busyAtArrival = chatQueues.has(chatId)
     let streamId = generateReqId('stream')
     let streamOpen = false
     let done = false
@@ -318,13 +320,14 @@ export function start({ botId, secret, onMessage, logger, onEvent, progress = tr
     }
 
     // 气泡要等这条消息真正轮到它再开：排队期间开会显示成「两条同时处理」。
-    void enqueue(chatId, async () => {
+    const runTask = async () => {
       // 斜杠命令几十毫秒就能答完，再开占位气泡只会多出一条「（本轮已结束）」：
       // 气泡开出来的回执回来时本轮已经结束，只能立刻把它关掉，用户那边就是一句噪音。
       const skipBubble = typeof skipProgress === 'function' && skipProgress(text)
-      if (progress && !skipBubble) openTimer = setTimeout(() => { void openBubble() }, FIRST_BUBBLE_DELAY_MS)
+      // 忙碌插话不新开气泡：旧任务的流还在写，再开一条会交叉。
+      if (progress && !skipBubble && !busyAtArrival) openTimer = setTimeout(() => { void openBubble() }, FIRST_BUBBLE_DELAY_MS)
       try {
-        await onMessage({ chatId, text, reply, sendFile })
+        await onMessage({ chatId, text, reply, sendFile, busy: busyAtArrival, arrivedAt: startedAt })
       } catch (error) {
         logger?.error?.('[dsh-im/wecom] 处理消息失败：' + (error?.message ?? error))
       } finally {
@@ -334,7 +337,14 @@ export function start({ botId, secret, onMessage, logger, onEvent, progress = tr
         stopTimers()
         if (orphan) void finishBubble(SELF_NOTES.orphan).catch(() => {})
       }
-    })
+    }
+    // 与微信通道一致：当前聊天已有任务在跑时，普通消息不再排队等待，立即按引导（steer）提交；
+    // 任务执行与用户插话并行，互不阻塞。
+    if (busyAtArrival) {
+      void runTask()
+    } else {
+      void enqueue(chatId, runTask)
+    }
   })
 
   client.connect()

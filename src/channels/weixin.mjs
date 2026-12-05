@@ -357,7 +357,7 @@ export async function start({ token, baseUrl, onMessage, logger, signal, typing 
       // 急件进来时普通队列里还有任务在跑：回复里带一句说明，让用户知道旧任务没结束。
       const busy = urgent && chatQueues.has(chatId)
       // 只入队，不 await：长轮询要立刻回去拉下一条，否则一条长任务会把通道堵死。
-      enqueue(chatId, async () => {
+      const runTask = async () => {
         // 插件已卸载就不要再往旧 peer 上发请求了。
         if (signal?.aborted) return
         await setTyping(chatId, 1, contextToken)
@@ -379,7 +379,14 @@ export async function start({ token, baseUrl, onMessage, logger, signal, typing 
           clearInterval(keepTyping)
           void setTyping(chatId, 2, contextToken)
         }
-      }, urgent)
+      }
+      // 当前聊天已有任务在跑：普通消息不再排到队尾，立即按引导提交；
+      // 命令仍走急件队列，避免 /new 等被长任务挡住。
+      if (!urgent && chatQueues.has(chatId)) {
+        void runTask()
+        continue
+      }
+      enqueue(chatId, runTask, urgent)
     }
   }
 }

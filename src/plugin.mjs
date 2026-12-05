@@ -233,6 +233,8 @@ export function apply(ctx) {
   const weixinState = { cursor: '' }
   let snapshot = {}
   let harness
+  // 本实例正在正常处理的聊天：防止「未送达回复巡检」把进行中的轮次当成重载遗留去补发（会重复回复）。
+  const inFlightChats = new Set()
 
   installApi(ctx, {
     logger,
@@ -291,6 +293,34 @@ export function apply(ctx) {
     }]))
   }
 
+  /**
+   * 主动轮（无等待者，例如后台任务完成/失败通知触发的 turn）的最终回复：
+   * 直接推到绑定聊天，不依赖用户先发消息。
+   */
+  const pushActiveReply = (chatKey, text) => {
+    const channel = channelOf(chatKey)
+    const chatId = chatIdOf(chatKey)
+    const body = String(text ?? '').trim()
+    if (!body) return
+    if (channel === 'weixin') {
+      const config = snapshot?.weixin
+      if (!config?.token) return
+      void sendWeixinText({ token: config.token, baseUrl: config.baseUrl, to: chatId, text: body })
+        .then(() => trace({ event: 'weixin-active-push', chat: chatKey, chars: body.length }))
+        .catch((error) => {
+          trace({ event: 'weixin-active-push-error', chat: chatKey, message: String(error?.message ?? error).slice(0, 200) })
+          // 主动推送失败不能静默丢掉：落盘，等下一次入站消息补投。
+          if (String(error?.code) !== '-14' && String(error?.code) !== '-1') pushOutbox({ channel, chatId, text: body })
+        })
+    } else if (channel === 'wecom') {
+      const client = current.wecom?.client
+      if (!client) return
+      void client.sendMessage(chatId, { msgtype: 'markdown', markdown: { content: body } })
+        .then(() => trace({ event: 'wecom-active-push', chat: chatKey, chars: body.length }))
+        .catch((error) => trace({ event: 'wecom-active-push-error', chat: chatKey, message: String(error?.message ?? error).slice(0, 200) }))
+    }
+  }
+
   const getHarness = () => {
     harness ??= createHarness(ctx, {
       logger,
@@ -298,6 +328,7 @@ export function apply(ctx) {
       resolveWorkspaceId,
       resolvePromptMode,
       onSessionCreated: (sessionId, chatKey) => recordSession(sessionId, chatKey),
+      onActiveReply: pushActiveReply,
       resolveChannelModel,
       restored: restoredBindings(),
       resolveReplyTimeout: () => Math.max(60_000, Number(snapshot.replyTimeoutMs) || 1_800_000),
@@ -431,6 +462,10 @@ export function apply(ctx) {
       }
       throw error
     }
+    // 忙碌时作为引导提交的消息没有独立回复：当前轮的等待者会统一发出最终结果。
+    if (result.steered) return { content: '', steered: true }
+    // 用户主动停止：给一句明确回执，不再自动切模型重试。
+    if (result.aborted) return { content: '（已停止本轮）' }
     if (result.text) return { content: result.text }
     if (result.reason !== 'timeout') return { content: '（本轮没有可发送的内容：' + result.reason + '）' }
     const minutes = Math.max(1, Math.round((snapshot.replyTimeoutMs ?? 1_800_000) / 60_000))
@@ -909,6 +944,8 @@ export function apply(ctx) {
     try {
       for (const item of list) {
         if (controller.signal.aborted) return
+        // 本实例正在正常处理的聊天不要抢：只在插件重载/重启后接管失主轮次，避免重复回复。
+        if (inFlightChats.has(item.chatKey)) continue
         const since = Date.parse(item.at ?? '') || 0
         // 只接管最近 6 小时的；更早的是残留，补发出来只会让人困惑。
         if (!since || Date.now() - since > 6 * 60 * 60 * 1000) { clearPendingTurn(item.chatKey); continue }
@@ -1004,7 +1041,8 @@ export function apply(ctx) {
       if (stopped) return
       const elapsed = Date.now() - started
       if (elapsed < thresholdMs) return
-      if (elapsed - lastSentAt < intervalMs) return
+      // lastSentAt 初始为 0：第一条不能被「距上次发送」的间隔拦住，否则阈值 180 秒会被 interval 600 秒覆盖。
+      if (lastSentAt > 0 && elapsed - lastSentAt < intervalMs) return
       if (sent >= maxSends) {
         stopped = true
         clearInterval(timer)
@@ -1071,7 +1109,10 @@ export function apply(ctx) {
     }
     let progress = null
     // 记录「这个聊天正在等回复」：插件热重载会杀掉内存里的等待者，新实例靠这条记录接手续发。
-    if (!command) markPendingTurn({ chatKey, channel })
+    if (!command) {
+      markPendingTurn({ chatKey, channel })
+      inFlightChats.add(chatKey)
+    }
     try {
         if (!command && channel === 'weixin') progress = startProgressReporter(chatKey, send)
         reply = command ? await runCommand(chatKey, command) : await answer(chatKey, text, send)
@@ -1108,7 +1149,7 @@ export function apply(ctx) {
       trace({ event: 'send-error', chat: chatKey, message: String(error?.message ?? error).slice(0, 300) })
       // -2 是服务端明确拒绝：内容没送出去。占位消息不必留（真回复会经 late 补发），
       // 其余回复落盘，下次这个通道收到消息时补投。
-      if (channel === 'weixin' && !command && !reply.late && String(error?.code) === '-2') {
+      if (channel === 'weixin' && !command && !reply.late && String(error?.code) !== '-14' && String(error?.code) !== '-1') {
         pushOutbox({ channel, chatId: chatIdOf(chatKey), text: iconed(finalContent) })
       }
     }
@@ -1145,8 +1186,8 @@ export function apply(ctx) {
             return
           } catch (error) {
             trace({ event: 'late-reply-error', chat: chatKey, attempt, message: String(error?.message ?? error).slice(0, 300) })
-            // 最后一次仍被 -2 拒绝就落盘，等下一次入站消息补投；别让长任务的回复凭空消失。
-            if (attempt === 2 && String(error?.code) === '-2') {
+            // 最后一次仍失败就落盘（token 失效除外），等下一次入站消息补投；别让长任务的回复凭空消失。
+            if (attempt === 2 && String(error?.code) !== '-14' && String(error?.code) !== '-1') {
               pushOutbox({ channel, chatId: chatIdOf(chatKey), text: iconed(lateText) })
             } else if (attempt < 2) {
               await sleep(20_000)
@@ -1156,7 +1197,9 @@ export function apply(ctx) {
       })
     }
     // 回复已发出（或已明确失败并落进 outbox），这条待回复记录可以清理了。
-    if (!command) clearPendingTurn(chatKey)
+    // steer 引导消息没有自己的回复，不能把本轮等待者的待回复记录清掉。
+    if (!command && !reply.steered) clearPendingTurn(chatKey)
+    if (!command) inFlightChats.delete(chatKey)
     if (!command) spawn('补会话图标', () => ensureTitlePrefix(getHarness().status(chatKey)?.sessionId, channel))
   }
 
@@ -1263,8 +1306,8 @@ export function apply(ctx) {
         const binding = getHarness().status('wecom:' + chatId)
         return binding ? getHarness().progressOf(binding.sessionId).join('\n') : ''
       },
-      onMessage: async ({ chatId, text, reply, sendFile }) => {
-        await handleIncoming('wecom:' + chatId, text, (content) => reply(content), sendFile)
+      onMessage: async ({ chatId, text, reply, sendFile, busy, arrivedAt }) => {
+        await handleIncoming('wecom:' + chatId, text, (content) => reply(content), sendFile, undefined, arrivedAt, busy)
       },
     })
   }
@@ -1375,8 +1418,16 @@ export function apply(ctx) {
 
   // 上一次热重载/重启时没等到回复的轮次：等通道就绪后接手续发。
   spawn('接管未送达回复', async () => {
-    await sleep(8000)
+    await sleep(3000)
     await recoverPendingTurns()
+  })
+
+  // 插件经常在回复途中被重载：定期巡检 pending-turns，避免只有启动那一次接管机会。
+  spawn('未送达回复巡检', async () => {
+    while (!controller.signal.aborted) {
+      await sleep(60_000)
+      try { await recoverPendingTurns() } catch { /* 下一轮再试 */ }
+    }
   })
 
   if (typeof ctx.effect === 'function') ctx.effect(() => () => { spawn('卸载通道', async () => { await stopWeixin(); await stopWecom() }) })

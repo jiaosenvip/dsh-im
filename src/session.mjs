@@ -21,6 +21,7 @@ export function createHarness(ctx, {
   resolveWorkspaceId,
   resolvePromptMode,
   onSessionCreated,
+  onActiveReply = null,
   resolveChannelModel,
   restored = {},
   replyTimeoutMs = 300_000,
@@ -53,6 +54,8 @@ export function createHarness(ctx, {
   const isPeerGone = (error) => /peer has been disposed|peer.*disposed/i.test(String(error?.message ?? error))
 
   const bindings = new Map()
+  // 当前正在等待回复的轮次数。>0 时后续消息按引导提交，避免排队等上一轮结束。
+  const inFlight = new Map()
   // 同一会话连发多条时，靠注册序号把轮次按先后分给对应的调用方。
   let nextWaiterOrder = 0
   // 一个会话可以有多个在等的调用方（连发两条、或超时后的补发窗口）。
@@ -68,18 +71,56 @@ export function createHarness(ctx, {
   }
 
   if (typeof ctx.on === 'function') {
+    // 主动轮（无等待者，如后台任务完成/失败通知触发的 turn）的最终回复收集：
+    // 轮次结束后由 onActiveReply 主动推送到绑定聊天，不需要用户先发消息。
+    const activeTurns = new Map()
     ctx.on('session/event', (session, event) => {
-      if (event && typeof event === 'object' && event.type === 'tool/call') {
-        const list = progressLog.get(session?.id) ?? []
+      if (!event || typeof event !== 'object') return
+      const sid = session?.id
+      if (event.type === 'tool/call') {
+        const list = progressLog.get(sid) ?? []
         let what = ''
         try { what = String(JSON.parse(event.data?.arguments ?? '{}')?.description ?? '') } catch { /* 参数不是 JSON 就不摘要 */ }
         list.push({ name: String(event.data?.name ?? '工具'), what })
         if (list.length > 10) list.shift()
-        progressLog.set(session?.id, list)
+        progressLog.set(sid, list)
       }
-      const pending = waiters.get(session?.id)
-      if (!pending || pending.size === 0 || !event || typeof event !== 'object') return
       const data = event.data ?? {}
+      if (event.type === 'turn/start') {
+        const hasWaiter = (waiters.get(sid)?.size ?? 0) > 0
+        activeTurns.set(sid, {
+          turn: Number.isSafeInteger(data.turn) ? data.turn : null,
+          texts: [],
+          push: !hasWaiter,
+        })
+      } else if (event.type === 'assistant/message') {
+        const item = activeTurns.get(sid)
+        if (item) {
+          const text = textOfMessage(data.message)
+          if (text) item.texts.push(text)
+        }
+      } else if (event.type === 'user/message') {
+        // 真实用户从其他入口（如 Web GUI）发来的消息不算主动轮，别重复推到 IM。
+        const item = activeTurns.get(sid)
+        if (item && data?.source?.kind === 'user') item.push = false
+      } else if (event.type === 'turn/end') {
+        const item = activeTurns.get(sid)
+        if (item) {
+          activeTurns.delete(sid)
+          // 只推「本轮从一开始就没有等待者」的主动轮；用户消息轮由 ask() 的等待者统一回复，避免重复。
+          if (item.push && (!Number.isSafeInteger(item.turn) || !Number.isSafeInteger(data.turn) || item.turn === data.turn)) {
+            const text = item.texts.join('\n\n').trim()
+            if (text) {
+              const chatKey = [...bindings.entries()].find(([, binding]) => binding.sessionId === sid)?.[0]
+              if (chatKey) {
+                try { onActiveReply?.(chatKey, text) } catch (error) { logger?.warn?.('[dsh-im] 主动推送失败：' + (error?.message ?? error)) }
+              }
+            }
+          }
+        }
+      }
+      const pending = waiters.get(sid)
+      if (!pending || pending.size === 0) return
       if (event.type === 'turn/start') {
         // 一轮只归一个等待者：交给最早一个还没认领轮次的，连发两条各得各的回复。
         const free = [...pending].filter((waiter) => waiter.turn === null).sort((a, b) => a.order - b.order)[0]
@@ -235,6 +276,7 @@ export function createHarness(ctx, {
         turn,
         onStart,
         markStarted() { started = true },
+        isStarted() { return started },
         finishIfUnstarted(reason) { if (!settled && !started) finish(reason) },
         bindTurn(value) { turn = value; waiter.turn = value },
         /** 已绑定轮次只认自己那一轮；未绑定只接受没人认领的轮次。 */
@@ -267,6 +309,8 @@ export function createHarness(ctx, {
     // ask() 的 start-timeout 定时器要靠它结算「一直没开始处理」的等待者；
     // 漏挂会让定时器回调抛 TypeError，直接把宿主进程带崩。
     promise.finishIfUnstarted = (reason) => waiterRef?.finishIfUnstarted(reason)
+    // 兜底轮询只在真正开始过这一轮后才有意义：没收到 turn/start 时读历史会拿错上一轮。
+    promise.hasStarted = () => waiterRef?.isStarted?.() === true
     return promise
   }
 
@@ -318,9 +362,32 @@ export function createHarness(ctx, {
     }
     const { sessionId } = await withHardTimeout(ensureSession(chatKey), 90_000, '会话创建')
     progressLog.delete(sessionId)
-    const running = (await state(sessionId))?.running === true
+    // state 可能还没反映刚提交的那一轮（连发消息的竞态），本地在途计数兜底。
+    const running = (await state(sessionId))?.running === true || (inFlight.get(sessionId) ?? 0) > 0
     const preferred = running ? await resolvePromptMode?.() : 'queue'
     const mode = preferred === 'steer' ? 'steer' : 'queue'
+    // 当前轮还在跑且系统设置为引导：只提交，不再挂等待者。
+    // 这一轮的回复由最早那个等待者统一收集，第二条消息不会排在上一轮后面。
+    if (running && mode === 'steer') {
+      try {
+        await withHardTimeout(invoke('prompt', {
+          sessionId,
+          mode,
+          content: [{ type: 'text', text }],
+          requestId: 'dsh-im-' + randomUUID(),
+        }, { timeoutMs: 30_000 }), 30_000, 'prompt 调用')
+      } catch (error) {
+        const missing = !retried && /not.?found|not found|unknown session/i.test(String(error?.message ?? error))
+        if (missing) {
+          bindings.delete(chatKey)
+          return ask({ chatKey, text, onSlowStart, replyTimeoutMs }, true, skipGreeting)
+        }
+        const wrapped = new Error(String(error?.message ?? error))
+        wrapped.failoverTrigger = 'prompt-error'
+        throw wrapped
+      }
+      return { text: '', reason: 'steered', steered: true, turn: null }
+    }
     let startDeadline = null
     // 先挂等待者再发 prompt，避免回复比注册更早到达而漏掉。
     const capMs = Number.isFinite(replyTimeoutMs) && replyTimeoutMs > 0 ? replyTimeoutMs : resolveReplyTimeout()
@@ -353,6 +420,8 @@ export function createHarness(ctx, {
         content: [{ type: 'text', text }],
         requestId: 'dsh-im-' + randomUUID(),
       }, { timeoutMs: 30_000 }), 30_000, 'prompt 调用')
+      // 提交成功：这一轮从此刻起算在途，后续消息看到它就走 steer 快速路径。
+      inFlight.set(sessionId, (inFlight.get(sessionId) ?? 0) + 1)
     } catch (error) {
       clearStartDeadline()
       pending.cancel()
@@ -367,16 +436,58 @@ export function createHarness(ctx, {
       throw wrapped
     }
     let result
+    let pollTimer = null
+    let polling = false
+    const askStartedAt = Date.now()
+    // 事件兜底：turn/end 丢失或插件重载错过事件时，state 变空闲后主动读最近回复，
+    // 避免客户端早就结束、微信却要等满 replyTimeout 才收到占位。
+    const pollEnded = new Promise((resolve) => {
+      pollTimer = setInterval(async () => {
+        if (polling || Date.now() - askStartedAt < 8000) return
+        polling = true
+        try {
+          if (!pending.hasStarted?.()) return
+          const current = await state(sessionId)
+          if (current && current.running !== true) {
+            const page = await history(sessionId, { maxMessages: 20 }).catch(() => null)
+            const texts = (page?.records ?? [])
+              .map((record) => record?.event)
+              .filter((event) => event?.type === 'assistant/message')
+              .map((event) => textOfMessage(event?.data?.message))
+              .filter(Boolean)
+            const text = texts.pop() ?? ''
+            if (text) {
+              clearInterval(pollTimer)
+              pollTimer = null
+              resolve({ text, reason: 'state-ended', turn: null })
+            }
+          }
+        } catch { /* 查询失败就下一轮再试 */ } finally { polling = false }
+      }, 5000)
+      pollTimer.unref?.()
+    })
     try {
-      // 「开始后一直没结束」不算异常，交给 replyTimeout 占位机制。
-      result = await pending
+      // 事件正常时由 pending 先返回；state 兜底只在事件丢失时接管。
+      result = await Promise.race([pending, pollEnded])
     } finally {
+      if (pollTimer) clearInterval(pollTimer)
+      // 兜底先结算时，把事件等待者也摘掉，避免它抢下一条消息的 turn/start。
+      pending.cancel()
       // 无论成功、超时还是抛错，慢启动定时器都必须收掉：
       // turn/start 没来时它不会自己清，会一直挂到 120 秒（也是测试进程不退出的原因）。
       clearStartDeadline()
+      // 本轮结束，在途计数归还；归零后下一条消息重新开新一轮。
+      const left = (inFlight.get(sessionId) ?? 1) - 1
+      if (left > 0) inFlight.set(sessionId, left)
+      else inFlight.delete(sessionId)
     }
-    // 模型快速失败：turn/end 带了错误对象/错误原因，也算异常，交给上层切换。
+    // 用户主动停止（aborted by user）不是模型异常：直接收尾，别触发自动切模型。
     const reasonText = String(result.reason ?? '')
+    const abortedByUser = /"kind"\s*:\s*"aborted"/.test(reasonText)
+      && /"reason"\s*:\s*\{\s*"kind"\s*:\s*"user"/.test(reasonText)
+    if (abortedByUser) {
+      return { text: String(result.text ?? ''), reason: 'aborted', aborted: true, turn: result.turn }
+    }
     const abnormalEnd = reasonText !== 'end'
       && reasonText !== 'timeout'
       && reasonText !== 'cancelled'

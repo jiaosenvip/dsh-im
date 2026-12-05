@@ -1,6 +1,6 @@
 {
   "name": "dsh-im",
-  "version": "0.10.9",
+  "version": "0.11.0",
   "private": true,
   "type": "module",
   "description": "把微信和企业微信接入 DSH：在聊天里直接与 agent 对话，配置页支持扫码登录、凭据与默认模型。",

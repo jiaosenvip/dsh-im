@@ -33,10 +33,10 @@ const DEFAULTS = Object.freeze({
   newSessionGreeting: true,
   weixin: {
     enabled: false,
-    // 微信 iLink 对同一会话的主动消息有配额；进度默认十分钟一条、最多两条。
+    // 微信 iLink 对同一会话的主动消息有配额；进度默认三分钟首条、五分钟间隔、最多两条。
     progress: true,
-    progressThresholdSec: 600,
-    progressIntervalSec: 600,
+    progressThresholdSec: 180,
+    progressIntervalSec: 300,
     progressMax: 2,
   },
   wecom: { enabled: false },
