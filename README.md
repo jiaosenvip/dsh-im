@@ -4,6 +4,20 @@
 
 零构建产物，只用两个运行时依赖（`@wecom/aibot-node-sdk`、`qrcode`）。
 
+> 当前版本 **0.11.1** · 适配 DSH **0.2.3-alpha.1 ~ 0.2.3-alpha.4**（已在 0.2.3-alpha.4 上实测）· Node.js **≥ 22.19**
+
+## 兼容性
+
+| 项目 | 要求 | 说明 |
+|---|---|---|
+| DSH | `0.2.3-alpha.1` ~ `0.2.3-alpha.4` | `package.json` 的 `dsh.compatibility.dshReleases` 逐版本标注；`engines.dsh` 为 `^0.2.3-alpha.2`，预发布版本同样参与范围匹配 |
+| Node.js | `>= 22.19` | 见 `engines.node` |
+| Profile | `desktop`、`web` | 需要宿主提供 `typertGateway`、`connection`、`webServer`；没有 `webServer` 时只是配置页不可用，消息通道照常工作 |
+
+DSH 0.2.3-alpha.4 把模型目录从 `session/modelCatalog` 搬到了 `models/catalog`（`ModelController`）。插件从 0.11.1 起先走新入口，宿主回报「端点不存在」时才自动回落旧入口，所以在 alpha.1 ~ alpha.4 上都不需要改配置；配置页的「默认模型」下拉、聊天里的 `/models`、模型异常自动切换共用同一份模型目录。
+
+升级 DSH 后如果模型列表为空或提示加载失败，先看 `~/.dsh/integrations/dsh-im/host-events.jsonl` 最新的 `catalog` / `catalog-error` 记录，再对照上表的适配范围。
+
 ## 工作原理
 
 | 通道 | 连接方式 | 需要的凭据 |
@@ -64,7 +78,9 @@
 
 ## 安装
 
-以本地目录安装（`file:` 依赖），装完重启一次 DSH：
+### 本地目录安装（`file:` 依赖）
+
+装完重启一次 DSH：
 
 ```powershell
 dsh plugin --profile desktop add "file:<插件目录>"
@@ -73,6 +89,15 @@ dsh plugin --profile desktop add "file:<插件目录>"
 - 依赖 `@wecom/aibot-node-sdk`、`qrcode` 从当前 npm 源安装。
 - 装完在「插件」页确认 `dsh-im` 已启用；改代码需要重启 DSH，改配置不需要（插件每 15 秒重读）。
 - 开发时可以不走安装：把文件同步到 `<profile>\node_modules\dsh-im`（保留 node_modules），再重载插件。
+
+### 从 GitHub 安装 / 升级（commit pin）
+
+```powershell
+dsh plugin --profile desktop add "github:jiaosenvip/dsh-im#<40 位 commit>"
+```
+
+- 用完整 40 位哈希固定版本（profile 的 `package.json` 里就是这种 pin），装完重启 DSH；升级时改 pin 后重新 `pnpm install`。
+- 手工改 profile 的 `package.json` 后必须确认能正常解析：写坏它会让 DSH 启动时 `JSON.parse` 失败、直接起不来。改完用 `node -e "JSON.parse(require('fs').readFileSync(process.argv[1],'utf8'))" <文件>` 验一遍。
 
 ## 配置
 
@@ -123,6 +148,8 @@ node test/check.mjs
 
 插件每次真正加载都会往 `~/.dsh/integrations/dsh-im/host-events.jsonl` 追加 apply + 模型目录自检结果，用来判断宿主侧是否已换成新代码。
 
+其中 `catalog` 记录的 `groups` 为 0 通常只是插件加载早于模型供应商注册完成，不代表失败；真正的失败会以 `catalog-error` / `catalog-retry` 出现，并带上宿主返回的错误原文。
+
 ## 已知限制
 
 - 一个 DSH 会话只记录最后绑定它的聊天；两个聊天用 `/s` 指向同一会话时，重载后只有最后那个聊天恢复绑定。
@@ -134,3 +161,8 @@ node test/check.mjs
 - 微信长轮询游标在进程内复用（换 token、断线重连不再从空开始）；DSH 重启后游标从空开始，若服务端重放历史消息，仍可能出现重复回复（待确认 iLink 语义）。
 - 模型异常自动切换只覆盖「没开始处理」与「快速异常结束」；跑一半卡死仍由 `replyTimeoutMs` 占位 + 补发兜底。
 - 插件热重载/重启会中断正在等待的轮次：新实例启动后按 `pending-turns.json` 接管最近 6 小时内未送达的轮次，等它在会话里跑完再补发最后一条回复（没有可补发内容时提示重发）；网关调用另加硬超时，避免切换模型时无限挂起。
+
+## 版本记录
+
+- **0.11.1**：适配 DSH 0.2.3-alpha.4 的模型目录迁移（`models/catalog`），保留对旧 `session/modelCatalog` 的回落；补回归用例。
+- **0.11.0**：企业微信引导模式、后台任务主动推送与心跳优化。
