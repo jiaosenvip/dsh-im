@@ -478,3 +478,44 @@ console.log('ok  route=' + route + ' slots=' + registrations.map((r) => r.name).
   assert.ok(pluginSource.includes('new-session-title'), 'plugin.mjs 没有在 /new 后固定「新会话」标题')
   assert.ok(pluginSource.includes('fix-greeting-title'), 'plugin.mjs 没有清理旧问候留下的别扭标题')
 }
+
+// 15. 回归：DSH 0.2.3-alpha.4 把模型目录从 session/modelCatalog 搬到了 models/catalog。
+//     新版必须走新入口（否则 /models 与模型故障转移全部报
+//     "no active Remote method exports this endpoint"），旧宿主必须回落到旧入口。
+{
+  const catalogValue = {
+    default: { provider: 'demo', model: 'm1' },
+    routableProviders: ['demo'],
+    groups: [{ id: 'demo', name: 'Demo', models: [{ id: 'm1', name: 'Model 1', reasoning: { defaultEffort: 'high' } }] }],
+    failures: [],
+  }
+  const endpointError = (namespace, method) => new Error('typert gateway: ' + namespace + '/' + method + ': no active Remote method exports this endpoint')
+  const harnessFor = (invoke) => createHarness(
+    { typertGateway: { invoke }, connection: { createPeer: () => ({ dispose() {} }) } },
+    { logger: silent },
+  )
+
+  const seen = []
+  const modern = harnessFor(async ({ namespace, method }) => {
+    seen.push(namespace + '/' + method)
+    if (namespace === 'models' && method === 'catalog') return catalogValue
+    throw endpointError(namespace, method)
+  })
+  const modernCatalog = await modern.modelCatalog()
+  assert.deepEqual(seen, ['models/catalog'], '新版宿主应优先走 models/catalog，不应再打已移除的 session/modelCatalog')
+  assert.equal(modernCatalog.groups[0].models[0].reasoning.defaultEffort, 'high', '模型思考强度元数据丢失')
+
+  const legacySeen = []
+  const legacy = harnessFor(async ({ namespace, method }) => {
+    legacySeen.push(namespace + '/' + method)
+    if (namespace === 'session' && method === 'modelCatalog') return catalogValue
+    throw endpointError(namespace, method)
+  })
+  const legacyCatalog = await legacy.modelCatalog()
+  assert.deepEqual(legacySeen.slice(0, 2), ['models/catalog', 'session/modelCatalog'], '旧宿主不认识 models/catalog 时必须回落到 session/modelCatalog')
+  assert.equal(legacyCatalog.groups[0].id, 'demo')
+
+  // 业务失败（不是端点不存在）必须原样抛出，不能被当成版本差异回退重试。
+  const failing = harnessFor(async () => { throw new Error('models/catalog: provider exploded') })
+  await assert.rejects(() => failing.modelCatalog(), /provider exploded/, '业务失败被错误地当成端点缺失回退了')
+}

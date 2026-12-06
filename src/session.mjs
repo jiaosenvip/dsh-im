@@ -141,7 +141,7 @@ export function createHarness(ctx, {
     }, { global: true })
   }
 
-  function callGateway(method, args, { signal, timeoutMs = 30_000 } = {}) {
+  function callGateway(method, args, { signal, timeoutMs = 30_000, namespace = 'session' } = {}) {
     /**
      * 自己管定时器，不用 AbortSignal.timeout：那个信号无法取消，
      * 每次调用都会把一个最长 60 秒的定时器留在事件循环里（自检要等它全部跑完才退出）。
@@ -158,7 +158,7 @@ export function createHarness(ctx, {
         // 插件重载/宿主回收 peer 后，gateway.invoke 可能既不返回也未必尊重 AbortSignal；
         // 再 race 一层硬超时，保证 ask 与故障转移不会无限挂起（2026-12-01 实测挂死 16 分钟）。
         return await withHardTimeout(
-          gateway.invoke({ namespace: 'session', method, args, signal: controller.signal, peer: target }),
+          gateway.invoke({ namespace, method, args, signal: controller.signal, peer: target }),
           ms + 5_000,
           '网关 ' + method,
         )
@@ -533,8 +533,28 @@ export function createHarness(ctx, {
   const status = (chatKey) => bindings.get(chatKey) ?? null
   const boundChats = () => [...bindings.entries()].map(([chatKey, binding]) => ({ chatKey, ...binding }))
 
+  /**
+   * 宿主不认识这个 Remote 端点时报错长这样（会带上命名空间与端点名）：
+   *   typert gateway: session/modelCatalog: no active Remote method exports this endpoint
+   * 它只说明「这个版本的宿主没导出该方法」，是可回退的版本差异，不是业务失败。
+   */
+  function isMissingEndpoint(error) {
+    return /no active Remote method|unknown method/i.test(String(error?.message ?? error))
+  }
+
+  /**
+   * 读取模型目录。
+   * DSH 0.2.3-alpha.4 把模型目录从 session 命名空间搬到了 models（ModelController.catalog），
+   * session/modelCatalog 不再导出；旧宿主则只有 session/modelCatalog。
+   * 先走新入口，端点不存在时回落到旧入口，让同一个插件版本同时服务升级前后的 DSH。
+   */
   async function modelCatalog() {
-    return invoke('modelCatalog', undefined, { timeoutMs: 30_000 })
+    try {
+      return await callGateway('catalog', {}, { timeoutMs: 30_000, namespace: 'models' })
+    } catch (error) {
+      if (!isMissingEndpoint(error)) throw error
+      return callGateway('modelCatalog', {}, { timeoutMs: 30_000 })
+    }
   }
 
   /** 列出宿主会话（按更新时间倒序，最多 3 页）。 */
