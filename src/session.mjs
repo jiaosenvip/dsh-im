@@ -25,6 +25,9 @@ export function createHarness(ctx, {
   resolveChannelModel,
   restored = {},
   replyTimeoutMs = 300_000,
+  onTitleRefreshed = null,
+  // 真实消息提交后多久去刷新标题：等主请求 header 落盘再跑（自检里调小）。
+  titleRefreshDelayMs = 4_000,
   resolveReplyTimeout = () => replyTimeoutMs,
   // /new 之后自动问候的回复上限：问候只是一句话，不该让用户的第一条消息等太久。
   resolveGreetingTimeout = () => 60_000,
@@ -65,6 +68,15 @@ export function createHarness(ctx, {
   const greetings = new Map()
   // 本轮最近的动作，进度气泡轮换时用来总结「干了啥」。
   const progressLog = new Map()
+  // DSH 把 rename 当成「用户显式改名」，会钉住标题并永久跳过自动生成；/new 为了让新
+  // 会话立刻有个像样的名字写的「新会话」正好触发这条规则，于是标题再也不会变。
+  // 这里记住我们写过的标题，在真实用户消息进来后调用 sessionTitle.refresh()——DSH
+  // 语义里唯一的「解除用户标题钉住并重新生成」入口。
+  const TITLE_REFRESH_INTERVAL_MS = 30_000
+  const titleRefreshAt = new Map()
+  const titleRefreshTimers = new Map()
+  const writtenTitles = new Map()
+  const userNamedTitles = new Set()
   // 重启/重载后继续复用上次的会话。
   for (const [chatKey, entry] of Object.entries(restored ?? {})) {
     if (chatKey && entry?.sessionId) bindings.set(chatKey, { sessionId: entry.sessionId, createdAt: Date.parse(entry.at ?? '') || Date.now() })
@@ -376,6 +388,7 @@ export function createHarness(ctx, {
           content: [{ type: 'text', text }],
           requestId: 'dsh-im-' + randomUUID(),
         }, { timeoutMs: 30_000 }), 30_000, 'prompt 调用')
+        if (!skipGreeting) scheduleTitleRefresh(sessionId)
       } catch (error) {
         const missing = !retried && /not.?found|not found|unknown session/i.test(String(error?.message ?? error))
         if (missing) {
@@ -422,6 +435,7 @@ export function createHarness(ctx, {
       }, { timeoutMs: 30_000 }), 30_000, 'prompt 调用')
       // 提交成功：这一轮从此刻起算在途，后续消息看到它就走 steer 快速路径。
       inFlight.set(sessionId, (inFlight.get(sessionId) ?? 0) + 1)
+      if (!skipGreeting) scheduleTitleRefresh(sessionId)
     } catch (error) {
       clearStartDeadline()
       pending.cancel()
@@ -591,6 +605,84 @@ export function createHarness(ctx, {
     return invoke('rename', { sessionId, title: text }, { timeoutMs: 20_000 })
   }
 
+  /** DSH 的标题服务；拿不到就说明宿主版本没暴露，静默退回「没有自动标题」。 */
+  function titleServices() {
+    try {
+      const titles = ctx.get?.('sessionTitle')
+      const sessions = ctx.get?.('sessions')
+      if (!titles || !sessions) return null
+      if (typeof titles.refresh !== 'function' || typeof titles.get !== 'function') return null
+      return { titles, sessions }
+    } catch { return null }
+  }
+
+  function titleState(sessionId) {
+    const services = titleServices()
+    const session = services?.sessions.get?.(sessionId)
+    if (!services || !session) return undefined
+    try {
+      const snapshot = services.titles.get(session)
+      if (!snapshot) return undefined
+      return { title: String(snapshot.title ?? ''), source: snapshot.source?.kind }
+    } catch { return undefined }
+  }
+
+  /** 标题是不是 /new 写的占位名（这种允许自动覆盖）。 */
+  function placeholderTitle(text) {
+    return /^[🟢🔵]?\s*新会话$/u.test(String(text ?? '').trim())
+  }
+
+  /** 记下 dsh-im 刚写入的标题；userNamed 表示这是用户 /new 时自己起的名字。 */
+  function recordTitle(sessionId, text, options = {}) {
+    if (!sessionId || !text) return
+    writtenTitles.set(sessionId, String(text))
+    if (options.userNamed === true) userNamedTitles.add(sessionId)
+  }
+
+  /** dsh-im 最后一次给这个会话写的标题（含图标前缀）；没写过返回 undefined。 */
+  function writtenTitle(sessionId) {
+    return writtenTitles.get(sessionId)
+  }
+
+  /** 只有「我们写的标题」或「新会话占位」才允许自动刷新，用户改过的名字不动。 */
+  function shouldRefreshTitle(sessionId) {
+    if (!sessionId || userNamedTitles.has(sessionId)) return false
+    if (Date.now() - (titleRefreshAt.get(sessionId) ?? 0) < TITLE_REFRESH_INTERVAL_MS) return false
+    const state = titleState(sessionId)
+    if (!state?.title) return false
+    if (placeholderTitle(state.title)) return true
+    return state.title === writtenTitles.get(sessionId)
+  }
+
+  /** 让 DSH 用会话里的真实对话重新生成标题（解除 rename 造成的钉住）。 */
+  async function refreshTitle(sessionId) {
+    const services = titleServices()
+    const session = services?.sessions.get?.(sessionId)
+    if (!services || !session) return { ok: false, reason: 'not-live' }
+    const snapshot = await services.titles.refresh(session)
+    const title = typeof snapshot?.title === 'string' ? snapshot.title : undefined
+    if (title) writtenTitles.set(sessionId, title)
+    return { ok: true, title }
+  }
+
+  /** 真实用户消息提交后安排一次标题刷新：等主请求 header 落盘再跑，失败只记日志。 */
+  function scheduleTitleRefresh(sessionId, { delayMs = titleRefreshDelayMs, force = false } = {}) {
+    if (!sessionId || titleRefreshTimers.has(sessionId)) return
+    const run = () => {
+      titleRefreshTimers.delete(sessionId)
+      if (force ? userNamedTitles.has(sessionId) : !shouldRefreshTitle(sessionId)) return
+      titleRefreshAt.set(sessionId, Date.now())
+      refreshTitle(sessionId).then((result) => {
+        if (result?.ok && result.title) onTitleRefreshed?.({ sessionId, title: result.title })
+      }).catch((error) => {
+        logger?.warn?.('[dsh-im] 自动标题刷新失败：' + (error?.message ?? error))
+      })
+    }
+    const timer = setTimeout(run, Math.max(0, Number(delayMs) || 0))
+    timer.unref?.()
+    titleRefreshTimers.set(sessionId, timer)
+  }
+
   async function selectModel(sessionId, selection) {
     return invoke('selectModel', { sessionId, ...selection }, { timeoutMs: 30_000 })
   }
@@ -603,5 +695,7 @@ export function createHarness(ctx, {
 
   return {
     ask, greet, awaitLateReply, newSession, modelCatalog, selectModel, state, projections, status, title, rename, listSessions, history, bind, boundChats, progressOf,
+    refreshTitle, recordTitle, shouldRefreshTitle, scheduleTitleRefresh, titleState, placeholderTitle,
+    writtenTitle,
   }
 }

@@ -519,3 +519,74 @@ console.log('ok  route=' + route + ' slots=' + registrations.map((r) => r.name).
   const failing = harnessFor(async () => { throw new Error('models/catalog: provider exploded') })
   await assert.rejects(() => failing.modelCatalog(), /provider exploded/, '业务失败被错误地当成端点缺失回退了')
 }
+
+// 16. 自动标题：/new 写下的「新会话」是一次用户来源的 rename，DSH 会钉住标题、永久跳过
+//     自动生成。真实用户消息提交后必须调用 sessionTitle.refresh() 解除钉住，否则标题
+//     永远停在「新会话」；用户自己起的名字（/new 带参数、或在别的界面改过名）不能覆盖。
+{
+  const makeTitleCtx = (initialTitle) => {
+    const state = { title: initialTitle, source: { kind: 'user' } }
+    const calls = { refresh: 0 }
+    const ctx = {
+      typertGateway: {
+        invoke: async ({ method }) => {
+          if (method === 'create') return { sessionId: 'session-title-smoke' }
+          if (method === 'state') return { running: false }
+          if (method === 'prompt') return { ok: true }
+          if (method === 'events') return { records: [] }
+          return {}
+        },
+      },
+      connection: { createPeer: () => ({ dispose() {} }) },
+      get: (name) => {
+        if (name === 'sessions') return { get: (id) => (id === 'session-title-smoke' ? { id } : undefined) }
+        if (name === 'sessionTitle') {
+          return {
+            get: () => ({ title: state.title, source: state.source }),
+            refresh: async () => {
+              calls.refresh += 1
+              state.title = '美团评论抓取'
+              state.source = { kind: 'provider' }
+              return { title: state.title, source: state.source }
+            },
+          }
+        }
+        return undefined
+      },
+    }
+    return { ctx, state, calls }
+  }
+  const makeHarness = (ctx, options = {}) => createHarness(ctx, {
+    logger: silent,
+    replyTimeoutMs: 200,
+    resolveReplyTimeout: () => 200,
+    minStartTimeoutMs: 10_000,
+    titleRefreshDelayMs: 10,
+    ...options,
+  })
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 80))
+
+  // 16a. 「新会话」占位：真实消息后解除钉住、生成真实标题，并把新标题回报给上层。
+  const first = makeTitleCtx('🟢 新会话')
+  const reports = []
+  const firstHarness = makeHarness(first.ctx, { onTitleRefreshed: (info) => reports.push(info) })
+  await firstHarness.ask({ chatKey: 'weixin:title-smoke', text: '帮我抓一下美团评论' })
+  await settle()
+  assert.equal(first.calls.refresh, 1, '真实消息后没有解除 /new 写下的标题钉住，标题会永远停在「新会话」')
+  assert.equal(reports[0]?.title, '美团评论抓取', '刷新后的标题没有回报给插件层（图标不会补上）')
+
+  // 16b. /new 带参数由用户起名：不能被自动标题覆盖。
+  const named = makeTitleCtx('🟢 每月报表')
+  const namedHarness = makeHarness(named.ctx)
+  namedHarness.recordTitle('session-title-smoke', '🟢 每月报表', { userNamed: true })
+  await namedHarness.ask({ chatKey: 'weixin:title-named', text: '再加一列环比' })
+  await settle()
+  assert.equal(named.calls.refresh, 0, '用户用 /new 起的名字被自动标题覆盖了')
+
+  // 16c. 用户在别的界面改过名（来源 user、不是「新会话」占位）：同样不能覆盖。
+  const renamed = makeTitleCtx('我的美团任务')
+  const renamedHarness = makeHarness(renamed.ctx)
+  await renamedHarness.ask({ chatKey: 'weixin:title-renamed', text: '继续' })
+  await settle()
+  assert.equal(renamed.calls.refresh, 0, '用户在别处改的名字被 IM 的自动标题覆盖了')
+}

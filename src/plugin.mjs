@@ -329,6 +329,11 @@ export function apply(ctx) {
       resolvePromptMode,
       onSessionCreated: (sessionId, chatKey) => recordSession(sessionId, chatKey),
       onActiveReply: pushActiveReply,
+      onTitleRefreshed: ({ sessionId, title }) => {
+        trace({ event: 'title-refreshed', sessionId, title })
+        const chatKey = getHarness().boundChats().find((item) => item.sessionId === sessionId)?.chatKey
+        if (chatKey) spawn('补会话图标', () => ensureTitlePrefix(sessionId, channelOf(chatKey)))
+      },
       resolveChannelModel,
       restored: restoredBindings(),
       resolveReplyTimeout: () => Math.max(60_000, Number(snapshot.replyTimeoutMs) || 1_800_000),
@@ -489,9 +494,17 @@ export function apply(ctx) {
     if (!sessionId || snapshot.titleIcon === false) return 'skipped'
     try {
       const im = getHarness()
-      const next = titleWithIcon(channel, await im.title(sessionId))
+      const current = await im.title(sessionId)
+      const state = im.titleState(sessionId)
+      // 用户在别的界面改过名（来源 user、不是我们写的、也不是「新会话」占位）：保留原样，
+      // 不抢标题，也不加图标——加图标本身会再 rename 一次，等于把用户改的名字钉死。
+      if (state?.source === 'user' && current && !im.placeholderTitle(current) && current !== im.writtenTitle(sessionId)) {
+        return 'skipped'
+      }
+      const next = titleWithIcon(channel, current)
       if (!next) return 'skipped'
       await im.rename(sessionId, next)
+      im.recordTitle(sessionId, next)
       trace({ event: 'title-prefixed', sessionId, title: next })
       return 'applied'
     } catch (error) {
@@ -507,6 +520,7 @@ export function apply(ctx) {
       if (!plain.startsWith('（系统自动消息')) return false
       const next = newSessionTitle(channel, snapshot.titleIcon)
       await getHarness().rename(sessionId, next)
+      getHarness().recordTitle(sessionId, next)
       trace({ event: 'fix-greeting-title', sessionId, title: next })
       return true
     } catch { return false }
@@ -669,12 +683,15 @@ export function apply(ctx) {
     if (command.name === 'history') return historyText(chatKey)
     if (command.name === 'new' || command.name === 'reset') {
       const binding = await getHarness().newSession(chatKey)
-      // 自动标题会被问候消息带成「（系统自动消息…」这类别扭文本。
-      // 这里直接写成「新会话」：用户来源的标题会钉住会话，DSH 不再自动改它。
-      // /new 历史研究 这种带参数的写法：参数就是标题，用户自己起名。
+      // 自动标题会被问候消息带成「（系统自动消息…」这类别扭文本，所以先写「新会话」占位。
+      // 这是用户来源的 rename，DSH 会钉住标题；真实用户消息到达后 session.mjs 会调用
+      // sessionTitle.refresh() 解除钉住、用真实对话重新生成。/new 带参数的标题是用户
+      // 自己起的名字，标记成 userNamed，永远不会被自动标题覆盖。
       const fixedTitle = newSessionTitle(channelOf(chatKey), snapshot.titleIcon, command.args)
+      const userNamed = newSessionTitleArg(command.args) !== ''
       try {
         await getHarness().rename(binding.sessionId, fixedTitle)
+        getHarness().recordTitle(binding.sessionId, fixedTitle, { userNamed })
         trace({ event: 'new-session-title', chat: chatKey, sessionId: binding.sessionId, title: fixedTitle })
       } catch (error) {
         trace({ event: 'new-session-title-error', chat: chatKey, sessionId: binding.sessionId, message: String(error?.message ?? error).slice(0, 200) })
