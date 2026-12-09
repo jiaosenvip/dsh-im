@@ -1,7 +1,7 @@
 import QRCode from 'qrcode'
 import { appendFile, mkdir, rename, stat } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
-import { dataDir, loadConfig, mutateConfig } from './config.mjs'
+import { dataDir, loadConfig, mutateConfig, parseModelSpec } from './config.mjs'
 import * as weixin from './channels/weixin.mjs'
 
 const ROUTE = '/plugins/dsh-im/api'
@@ -133,6 +133,8 @@ export function createHandler({ onChange, logger, getCatalog, saveChannelModel, 
       // 客户端输入框默认显示的是掩码，掩码不是真 id，绝不能当 botId 存回去。
       const nextBotId = String(payload?.botId ?? '').trim()
       const secret = String(payload?.secret ?? '').trim()
+      // 掩码只用于展示，绝不能当真实 botId 写回（2026-12-09 修复：UI 曾把 abcd**** 当输入提交）。
+      if (nextBotId && nextBotId.includes('****')) throw new Error('Bot ID 不能包含掩码，请填写完整 Bot ID')
       if (!secret) throw new Error('secret 需要填写')
       return applyChange((config) => {
         const previous = config.wecom ?? {}
@@ -168,7 +170,10 @@ export function createHandler({ onChange, logger, getCatalog, saveChannelModel, 
 
     if (method === 'channel.model') {
       if (typeof saveChannelModel !== 'function') throw new Error('保存模型不可用')
-      await saveChannelModel(String(payload?.channel ?? ''), payload?.model ? String(payload.model) : '')
+      const model = payload?.model ? String(payload.model) : ''
+      // 与命令行同一口径：空串/off 表示清除，其余必须是 provider/model。
+      if (model && model !== 'off' && !parseModelSpec(model)) throw new Error('模型格式应为 provider/model 或 off')
+      await saveChannelModel(String(payload?.channel ?? ''), model === 'off' ? '' : model)
       return state()
     }
 
@@ -263,7 +268,8 @@ export function installApi(ctx, options) {
           payload = { ok: true, value: await handle(body?.method, body?.payload ?? {}) }
         } catch (error) {
           options.logger?.warn?.('[dsh-im] 配置页动作失败：' + (error?.message ?? error))
-          payload = { ok: false, error: String(error?.message ?? error) }
+          // 内部错误里的 URL（含票据）不外传，完整原文只进宿主日志。
+          payload = { ok: false, error: String(error?.message ?? error).replace(/https?:\/\/\S+/g, '<url>').slice(0, 300) }
         }
         // 客户端可能中途断开：往已销毁的响应上写头会抛 ERR_STREAM_WRITE_AFTER_END。
         if (response.writableEnded || response.destroyed) return

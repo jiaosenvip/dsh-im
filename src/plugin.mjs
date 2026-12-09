@@ -4,14 +4,15 @@
  */
 import { appendFileSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { realpath, stat } from 'node:fs/promises'
-import { basename, join, resolve, sep } from 'node:path'
+import { basename, join, resolve } from 'node:path'
 import { channelOf, chatIdOf, dataDir, dsBusyEnter, loadConfig, loadSessions, mutateConfig, parseModelSpec, recordSession } from './config.mjs'
 import { extractFileMarkers, extractLooseFileMarkers } from './filemarks.mjs'
 import { extractFileLinks } from './filelinks.mjs'
 import { COMMANDS, installApi } from './api.mjs'
 import { createHarness } from './session.mjs'
 import * as weixin from './channels/weixin.mjs'
-import { start as startWecom } from './channels/wecom.mjs'
+import { splitUtf8, start as startWecom } from './channels/wecom.mjs'
+import { insidePath } from './paths.mjs'
 
 export const name = 'dsh-im'
 export const inject = ['typertGateway', 'connection']
@@ -118,17 +119,29 @@ export function savePendingTurns(list) {
   } catch { /* 落盘失败不影响主流程 */ }
 }
 
-/** 同聊天只留最新一条：连发消息时以最后一次处理为准。 */
+/**
+ * 记录一条待接管轮次，返回本轮令牌。
+ * 同聊天并发（busy 时插话 / queue 排队）时，先完成的一轮不能清掉后一轮的记录：
+ * clearPendingTurn 只有拿到同一令牌才删。
+ */
 export function markPendingTurn(entry) {
-  if (!entry?.chatKey) return
+  if (!entry?.chatKey) return ''
+  const token = String(entry.token ?? (Date.now().toString(36) + '-' + Math.random().toString(36).slice(2)))
   const list = loadPendingTurns().filter((item) => item.chatKey !== entry.chatKey)
-  list.push({ chatKey: entry.chatKey, channel: entry.channel, at: new Date().toISOString() })
+  list.push({ chatKey: entry.chatKey, channel: entry.channel, at: new Date().toISOString(), token })
   savePendingTurns(list)
+  return token
 }
 
-export function clearPendingTurn(chatKey) {
+/** 不带 token 时清掉该聊天的全部记录（失效清理）；带 token 只清匹配的那一条。 */
+export function clearPendingTurn(chatKey, token) {
   const list = loadPendingTurns()
-  const next = list.filter((item) => item.chatKey !== chatKey)
+  const next = list.filter((item) => {
+    if (item.chatKey !== chatKey) return true
+    if (token === undefined) return false
+    // 旧格式（无 token）视为同一条记录，一并清掉，避免永久残留。
+    return item.token !== undefined && item.token !== token
+  })
   if (next.length !== list.length) savePendingTurns(next)
 }
 
@@ -235,7 +248,8 @@ export function apply(ctx) {
   let snapshot = {}
   let harness
   // 本实例正在正常处理的聊天：防止「未送达回复巡检」把进行中的轮次当成重载遗留去补发（会重复回复）。
-  const inFlightChats = new Set()
+  // chatKey -> 并发在途数：同聊天两条消息并行时，先结束的一条不能把另一条从集合里删掉。
+  const inFlightChats = new Map()
 
   installApi(ctx, {
     logger,
@@ -413,6 +427,31 @@ export function apply(ctx) {
         const result = await getHarness().ask({ chatKey, text, onSlowStart })
         return result
       } catch (error) {
+        // 消息已经提交进失败的那一轮：只切模型、请用户重发，绝不能把原文再提交一遍（H10）。
+        if (error?.submitted) {
+          try {
+            currentIndex = await locate()
+            const next = flat?.length ? pickNext() : null
+            if (next) {
+              switches += 1
+              const label = next.provider + '/' + next.id
+              trace({ event: 'model-failover', chat: chatKey, from: switches, reason: String(error.message).slice(0, 80), to: label, resend: false })
+              const binding = getHarness().status(chatKey)
+              if (binding) {
+                await Promise.race([
+                  getHarness().selectModel(binding.sessionId, { provider: next.provider, model: next.id, ...(next.effort ? { reasoningEffort: next.effort } : {}) }),
+                  new Promise((_, reject) => setTimeout(() => reject(new Error('切换模型 30 秒无响应')), 30_000)),
+                ])
+              }
+              try { await send(applyChannelIcon(channel, '⚠️ 本轮被模型异常中断，已切到 ' + label + '。消息没有重发，请再发一次刚才的内容。', snapshot.messageIcon !== false)) } catch { /* 通知失败不影响收尾 */ }
+              error.notified = true
+            }
+          } catch (switchError) {
+            trace({ event: 'model-failover-switch-error', chat: chatKey, message: String(switchError).slice(0, 200) })
+          }
+          error.switched = switches
+          throw error
+        }
         if (!error?.failoverTrigger || switches >= maxSwitches) {
           // 把真实切换次数带出去，供上层文案与诊断使用。
           error.switched = switches
@@ -734,6 +773,10 @@ export function apply(ctx) {
    * options.quiet = true 时只记日志、不往聊天里发提示（自动附件用），
    * 避免「模型写错路径」这类小事在用户那边变成一条报错消息。
    */
+  /**
+   * 发送一个本地文件；返回是否真的发出去（自动附件用它决定要不要提示失败）。
+   * quiet = true 时只记日志、不往聊天里发提示（自动附件用）。
+   */
   async function sendLocalFile(chatKey, args, sendFile, send, options = {}) {
     const channel = channelOf(chatKey)
     const icon = (value) => applyChannelIcon(channel, value, snapshot.messageIcon !== false)
@@ -741,56 +784,59 @@ export function apply(ctx) {
     const notify = async (text) => { if (!quiet) await send(icon(text)) }
     if (!args) {
       await notify('用法：/file <相对或绝对路径>\n例如：/file 今日新闻简报_2026-11-26.md')
-      return
+      return false
     }
     if (typeof sendFile !== 'function') {
       await notify('当前通道不支持发送文件。')
-      return
+      return false
     }
     try {
       const root = resolve(snapshot.cwd ?? process.cwd())
       const filePath = resolve(root, args)
       // 目标必须落在工作区（或配置允许的额外目录）内：
       // resolve 会折叠 ../，../../ 能跳出去。
-      const insidePath = (base, target) => target === base || target.startsWith(base.endsWith(sep) ? base : base + sep)
       // 工作区之外的常用归档目录（桌面等）常常是成果文件真正的落点，
       // 只认工作区会让这些文件发不出去，因此在配置里额外放行若干目录。
       const allowedRoots = sendRoots()
       if (!allowedRoots.some((base) => insidePath(base, filePath))) {
         trace({ event: 'file-blocked', chat: chatKey, target: String(args).slice(0, 200) })
         await notify('只能发送工作区内的文件。')
-        return
+        return false
       }
       const info = await stat(filePath)
       // resolve 只做字符串折叠，挡不住工作区里指向外部的符号链接/junction：
       // 拿真实路径再比一次，否则 /file link/.ssh/id_rsa 能读到工作区外的私钥。
       try {
         const realFile = await realpath(filePath)
-        const realAllowed = await Promise.all([
-          realpath(allowedRoots[0]),
-          ...allowedRoots.slice(1).map((base) => realpath(base).catch(() => base)),
-        ])
+        const realAllowed = await Promise.all(allowedRoots.map((base) => realpath(base).catch(() => base)))
         if (!realAllowed.some((base) => insidePath(base, realFile))) {
           trace({ event: 'file-blocked-link', chat: chatKey, target: String(args).slice(0, 200) })
           await notify('这个文件通过链接指向了工作区外，不能发送。')
-          return
+          return false
         }
-      } catch { /* realpath 失败交给下面的 stat 报错 */ }
+      } catch (error) {
+        // 校验不了就不放行：以前这里静默跳过，等于把「无法校验」当成「校验通过」。
+        trace({ event: 'file-blocked-realpath', chat: chatKey, target: String(args).slice(0, 200), message: String(error?.message ?? error).slice(0, 200) })
+        await notify('无法解析文件真实路径，已拒绝发送：' + (error?.message ?? error))
+        return false
+      }
       if (!info.isFile()) {
         await notify('不是文件：' + args)
-        return
+        return false
       }
       if (info.size > 50 * 1024 * 1024) {
         await notify('文件超过 50MB（企微上传上限约 50MB），先压缩一下。')
-        return
+        return false
       }
       const sent = await sendFile(filePath)
       const size = sent.bytes > 1024 * 1024 ? (sent.bytes / 1024 / 1024).toFixed(1) + ' MB' : Math.max(1, Math.round(sent.bytes / 1024)) + ' KB'
       trace({ event: 'file-sent', chat: chatKey, name: sent.filename, bytes: sent.bytes })
       await notify('已发送：' + sent.filename + '（' + size + '）')
+      return true
     } catch (error) {
       trace({ event: 'file-error', chat: chatKey, message: String(error?.message ?? error).slice(0, 300) })
       await notify('发送文件失败：' + (error?.message ?? error))
+      return false
     }
   }
 
@@ -816,39 +862,52 @@ export function apply(ctx) {
   const pushOutbox = (entry) => {
     const text = String(entry?.text ?? '')
     if (!entry?.channel || !entry?.chatId || !text) return
+    // offset：分片中途失败时已经发出去多少字符，补投只发剩下的部分，避免整段重发。
+    const offset = Math.max(0, Number(entry?.offset) || 0)
     // 同通道同聊天同内容只留一条：重试成功前的失败记录不会在补投时发两遍。
     const list = loadOutbox().filter((item) => !(item.channel === entry.channel && String(item.chatId) === String(entry.chatId) && item.text === text))
-    list.push({ channel: entry.channel, chatId: String(entry.chatId), text, at: new Date().toISOString() })
+    list.push({ channel: entry.channel, chatId: String(entry.chatId), text, offset, at: new Date().toISOString() })
     saveOutbox(list.slice(-OUTBOX_MAX))
-    trace({ event: 'reply-outbox', channel: entry.channel, chat: entry.chatId, chars: text.length })
+    trace({ event: 'reply-outbox', channel: entry.channel, chat: entry.chatId, chars: text.length, offset })
   }
   let flushingOutbox = false
-  /** 补投 outbox；一条失败就停下，其余留到下次，别连着撞限流。 */
-  async function flushOutbox(channel) {
-    if (flushingOutbox || channel !== 'weixin') return
-    const config = snapshot?.weixin
-    if (!config?.token) return
+  /**
+   * 补投 outbox：微信与企微都走这里；一条失败只保留它自己，不阻塞其它聊天。
+   * 补投窗口与超时补发一致：超过 12 小时的旧回复不再补投。
+   */
+  async function flushOutbox() {
+    if (flushingOutbox) return
     const list = loadOutbox()
     if (!list.length) return
     flushingOutbox = true
     const keep = []
-    let blocked = false
-    // 补发窗口与超时补发一致：超过 12 小时的旧回复不再补投，免得突然收到几天前的消息。
     const expiredBefore = Date.now() - 12 * 60 * 60 * 1000
     try {
       for (const item of list) {
-        if (item.channel !== 'weixin' || blocked) { keep.push(item); continue }
         if ((Date.parse(item.at ?? '') || 0) < expiredBefore) {
-          trace({ event: 'outbox-expired', channel: 'weixin', chat: item.chatId })
+          trace({ event: 'outbox-expired', channel: item.channel, chat: item.chatId })
           continue
         }
+        const rest = String(item.text ?? '').slice(Math.max(0, Number(item.offset) || 0))
+        if (!rest.trim()) continue
         try {
-          await weixin.send({ token: config.token, baseUrl: config.baseUrl, to: item.chatId, text: item.text })
-          trace({ event: 'outbox-sent', channel: 'weixin', chat: item.chatId, chars: item.text.length })
+          if (item.channel === 'weixin') {
+            const config = snapshot?.weixin
+            if (!config?.token) { keep.push(item); continue }
+            await weixin.send({ token: config.token, baseUrl: config.baseUrl, to: item.chatId, text: rest })
+          } else if (item.channel === 'wecom') {
+            const client = current.wecom?.client
+            if (!client) { keep.push(item); continue }
+            for (const chunk of splitUtf8(rest)) {
+              await withTimeout(client.sendMessage(item.chatId, { msgtype: 'markdown', markdown: { content: chunk } }), 15_000, '企微发送超时')
+            }
+          } else {
+            continue
+          }
+          trace({ event: 'outbox-sent', channel: item.channel, chat: item.chatId, chars: rest.length })
         } catch (error) {
-          blocked = true
           keep.push(item)
-          trace({ event: 'outbox-failed', channel: 'weixin', chat: item.chatId, message: String(error?.message ?? error).slice(0, 200) })
+          trace({ event: 'outbox-failed', channel: item.channel, chat: item.chatId, message: String(error?.message ?? error).slice(0, 200) })
         }
       }
     } finally {
@@ -1112,7 +1171,7 @@ export function apply(ctx) {
       ...(queuedMs === undefined ? {} : { waitMs: queuedMs }),
     })
     // 上一次被 -2 拒绝、还没送达的回复：趁这条消息处理时补投（不阻塞本轮）。
-    if (channel === 'weixin' && loadOutbox().length) spawn('补投未送达回复', () => flushOutbox(channel))
+    if (loadOutbox().length) spawn('补投未送达回复', () => flushOutbox())
     // 命令分支也要包 try：/file 和 /restart 内部都会二次 send，通道一挂就会
     // 把异常抛回通道层，用户那边什么都收不到。
     if (command && (command.name === 'file' || command.name === 'sendfile')) {
@@ -1132,13 +1191,16 @@ export function apply(ctx) {
       return
     }
     let progress = null
-    // 记录「这个聊天正在等回复」：插件热重载会杀掉内存里的等待者，新实例靠这条记录接手续发。
-    if (!command) {
-      markPendingTurn({ chatKey, channel })
-      inFlightChats.add(chatKey)
-    }
+    // 外层 try/finally：文件标记解析等任何非预期异常都要回收在途计数与待回复记录（M2）。
+    let pendingToken = ''
     try {
-        if (!command && channel === 'weixin') progress = startProgressReporter(chatKey, send)
+      // 记录「这个聊天正在等回复」：插件热重载会杀掉内存里的等待者，新实例靠这条记录接手续发。
+      if (!command) {
+        pendingToken = markPendingTurn({ chatKey, channel })
+        inFlightChats.set(chatKey, (inFlightChats.get(chatKey) ?? 0) + 1)
+      }
+      if (!command && channel === 'weixin') progress = startProgressReporter(chatKey, send)
+      try {
         reply = command ? await runCommand(chatKey, command) : await answer(chatKey, text, send)
         if (typeof reply === 'string') reply = { content: reply }
         // 急件插队时普通任务还在跑：明确告诉用户旧回复会晚到，别以为它丢了。
@@ -1213,58 +1275,78 @@ export function apply(ctx) {
       trace({ event: 'send-error', chat: chatKey, message: String(error?.message ?? error).slice(0, 300) })
       // -2 是服务端明确拒绝：内容没送出去。占位消息不必留（真回复会经 late 补发），
       // 其余回复落盘，下次这个通道收到消息时补投。
-      if (channel === 'weixin' && !command && !reply.late && String(error?.code) !== '-14' && String(error?.code) !== '-1') {
-        pushOutbox({ channel, chatId: chatIdOf(chatKey), text: iconed(finalContent) })
+      if (!command && !reply.late && String(error?.code) !== '-14' && String(error?.code) !== '-1') {
+        pushOutbox({ channel, chatId: chatIdOf(chatKey), text: iconed(finalContent), offset: Number(error?.sentChars) || 0 })
       }
     }
     // 占位消息发出后不再发进度：把微信主动消息的配额留给最终的补发。
     if (reply.late) progress?.stop()
+    let attachmentFailed = 0
     try {
       for (const target of attachments) {
         // 单个附件失败不能连累后面的附件，也不能跳过最后的进度清理。
         // quiet：自动附件失败只记日志，不往聊天里发「发送文件失败」噪音；
         // 文件不存在（模型写错路径）同样静默，用户至少还能收到正文。
         try {
-          await sendLocalFile(chatKey, target, sendFile, send, { quiet: true })
+          const ok = await sendLocalFile(chatKey, target, sendFile, send, { quiet: true })
+          if (ok === false) attachmentFailed += 1
         } catch (error) {
+          attachmentFailed += 1
           trace({ event: 'attach-error', chat: chatKey, target, message: String(error?.message ?? error).slice(0, 200) })
         }
       }
     } finally {
       progress?.stop()
     }
+    if (attachmentFailed > 0) {
+      // 正文可能已经发出去了，但文件没到；明确告诉用户，别让人以为文件在聊天里。
+      try { await send(iconed('⚠️ 有 ' + attachmentFailed + ' 个附件没发出去，可以回复 /file <路径> 重试。')) } catch { /* 提示失败不重试 */ }
+    }
     // 超时占位之后，把本轮真正的回复补发出去（长任务跑完也能送到）。
     // 关键：这里绝不能 await —— 补发窗口最长 12 小时，await 会把该聊天的后续消息
     // 全部堵在队列里，表现得就像「插件不回消息」。
     if (reply.late) {
       spawn('超时补发 ' + chatKey, async () => {
-        const lateText = String((await reply.late.catch(() => '')) ?? '').trim()
-        if (!lateText) {
-          trace({ event: 'late-reply-empty', chat: chatKey })
-          return
-        }
-        for (let attempt = 1; attempt <= 2; attempt += 1) {
-          try {
-            await send(iconed(lateText))
-            trace({ event: 'replied', chat: chatKey, chars: lateText.length, preview: oneLine(lateText, 60), late: true, attempt })
+        try {
+          const lateText = String((await reply.late.catch(() => '')) ?? '').trim()
+          if (!lateText) {
+            trace({ event: 'late-reply-empty', chat: chatKey })
             return
-          } catch (error) {
-            trace({ event: 'late-reply-error', chat: chatKey, attempt, message: String(error?.message ?? error).slice(0, 300) })
-            // 最后一次仍失败就落盘（token 失效除外），等下一次入站消息补投；别让长任务的回复凭空消失。
-            if (attempt === 2 && String(error?.code) !== '-14' && String(error?.code) !== '-1') {
-              pushOutbox({ channel, chatId: chatIdOf(chatKey), text: iconed(lateText) })
-            } else if (attempt < 2) {
-              await sleep(20_000)
+          }
+          for (let attempt = 1; attempt <= 2; attempt += 1) {
+            try {
+              await send(iconed(lateText))
+              trace({ event: 'replied', chat: chatKey, chars: lateText.length, preview: oneLine(lateText, 60), late: true, attempt })
+              return
+            } catch (error) {
+              trace({ event: 'late-reply-error', chat: chatKey, attempt, message: String(error?.message ?? error).slice(0, 300) })
+              // 最后一次仍失败就落盘（token 失效除外），等巡检补投；别让长任务的回复凭空消失。
+              if (attempt === 2 && String(error?.code) !== '-14' && String(error?.code) !== '-1') {
+                pushOutbox({ channel, chatId: chatIdOf(chatKey), text: iconed(lateText), offset: Number(error?.sentChars) || 0 })
+              } else if (attempt < 2) {
+                await sleep(20_000)
+              }
             }
           }
+        } finally {
+          // 真回复已送达或已落 outbox，这时才清待接管记录；补发窗口内重载仍能接管（H6）。
+          if (pendingToken) clearPendingTurn(chatKey, pendingToken)
         }
       })
     }
     // 回复已发出（或已明确失败并落进 outbox），这条待回复记录可以清理了。
-    // steer 引导消息没有自己的回复，不能把本轮等待者的待回复记录清掉。
-    if (!command && !reply.steered) clearPendingTurn(chatKey)
-    if (!command) inFlightChats.delete(chatKey)
-    if (!command) spawn('补会话图标', () => ensureTitlePrefix(getHarness().status(chatKey)?.sessionId, channel))
+    // steer 引导消息没有自己的回复；late 补发要等真回复送达后才清（H6）。
+    if (!command && !reply.steered && !reply.late) clearPendingTurn(chatKey, pendingToken)
+  } finally {
+    // 异常也要回收在途计数，否则这个聊天的巡检会永久跳过（M2）。
+    if (!command) {
+      const left = (inFlightChats.get(chatKey) ?? 1) - 1
+      if (left > 0) inFlightChats.set(chatKey, left)
+      else inFlightChats.delete(chatKey)
+      if (!reply.late && !reply.steered && pendingToken) clearPendingTurn(chatKey, pendingToken)
+      spawn('补会话图标', () => ensureTitlePrefix(getHarness().status(chatKey)?.sessionId, channel))
+    }
+  }
   }
 
   /** 停掉微信长轮询，并等旧循环真的退出后才返回。 */

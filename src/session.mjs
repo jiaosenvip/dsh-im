@@ -139,6 +139,8 @@ export function createHarness(ctx, {
         if (free) {
           free.bindTurn(Number.isSafeInteger(data.turn) ? data.turn : null)
           free.markStarted()
+          // queue 模式先挂的等待者：新的 turn/start 到了才允许收事件（H9）。
+          free.arm?.()
           try { free.onStart?.() } catch { /* 回调出错不影响事件分发 */ }
         }
         return
@@ -265,10 +267,11 @@ export function createHarness(ctx, {
    * @param onStart - turn/start 到达时的回调。
    * @param boundTurn - 预绑定的轮次（补发窗口用）。
    */
-  function collectReply(sessionId, capMs, onStart = null, boundTurn = null) {
+  function collectReply(sessionId, capMs, onStart = null, boundTurn = null, options = {}) {
     let abort = null
     // executor 里创建的 waiter 要暴露给 ask() 的 start-timeout 定时器。
     let waiterRef = null
+    let settledFlag = false
     const promise = new Promise((resolve) => {
       const parts = []
       let turn = Number.isSafeInteger(boundTurn) ? boundTurn : null
@@ -277,23 +280,28 @@ export function createHarness(ctx, {
       const finish = (reason) => {
         if (settled) return
         settled = true
+        settledFlag = true
         clearTimeout(timer)
         detach()
         resolve({ text: parts.join('\n\n').trim(), reason, turn })
       }
       const timer = setTimeout(() => finish('timeout'), capMs)
       let started = false
+      // queue 模式排队时，旧轮的事件还在路上：等到新 turn/start 再收（H9）。
+      let armed = options.waitForStart !== true
       const waiter = {
         order: nextWaiterOrder++,
         turn,
         onStart,
         markStarted() { started = true },
         isStarted() { return started },
+        arm() { armed = true },
         finishIfUnstarted(reason) { if (!settled && !started) finish(reason) },
         bindTurn(value) { turn = value; waiter.turn = value },
         /** 已绑定轮次只认自己那一轮；未绑定只接受没人认领的轮次。 */
         accepts(eventTurn, claimed) {
           if (settled) return false
+          if (!armed) return false
           if (Number.isSafeInteger(turn)) return !Number.isSafeInteger(eventTurn) || eventTurn === turn
           if (!Number.isSafeInteger(eventTurn)) return true
           return claimed === undefined || !claimed.has(eventTurn)
@@ -318,6 +326,7 @@ export function createHarness(ctx, {
       abort = () => finish('cancelled')
     })
     promise.cancel = () => abort?.()
+    promise.isSettled = () => settledFlag
     // ask() 的 start-timeout 定时器要靠它结算「一直没开始处理」的等待者；
     // 漏挂会让定时器回调抛 TypeError，直接把宿主进程带崩。
     promise.finishIfUnstarted = (reason) => waiterRef?.finishIfUnstarted(reason)
@@ -348,7 +357,25 @@ export function createHarness(ctx, {
         return { text: texts.pop() ?? '', reason: 'ended' }
       }
     } catch { return { text: '', reason: 'gone' } }
-    return collectReply(sessionId, capMs, null, turn)
+    const pending = collectReply(sessionId, capMs, null, turn)
+    // 注册前这一轮可能刚好结束：再查一次 state，已结束就直接读历史，别白等 12 小时（M15）。
+    try {
+      const again = await state(sessionId)
+      if (again && again.running !== true && !pending.isSettled()) {
+        const page = await history(sessionId, { maxMessages: 10 })
+        const texts = (page?.records ?? [])
+          .map((record) => record?.event)
+          .filter((event) => event?.type === 'assistant/message')
+          .map((event) => textOfMessage(event?.data?.message))
+          .filter(Boolean)
+        const text = texts.pop() ?? ''
+        if (text) {
+          pending.cancel()
+          return { text, reason: 'ended', turn }
+        }
+      }
+    } catch { /* 查询失败就继续等事件 */ }
+    return pending
   }
 
   async function state(sessionId) {
@@ -406,7 +433,7 @@ export function createHarness(ctx, {
     const capMs = Number.isFinite(replyTimeoutMs) && replyTimeoutMs > 0 ? replyTimeoutMs : resolveReplyTimeout()
     const pending = collectReply(sessionId, capMs, () => {
       if (startDeadline) { clearTimeout(startDeadline); startDeadline = null }
-    })
+    }, null, { waitForStart: running })
     // 会话本来就在跑（消息以 steer/queue 插进当前轮次）时不会再有 turn/start，
     // 用「没开始处理」去判定只会把一次正常的插话误判成模型异常，然后反复切模型。
     // 这种情况交给 replyTimeout 的占位机制，只对真正空闲、等着开新一轮的会话计时。
@@ -511,6 +538,8 @@ export function createHarness(ctx, {
     if (abnormalEnd) {
       const wrapped = new Error('模型本轮异常结束：' + reasonText.slice(0, 120))
       wrapped.failoverTrigger = 'turn-error'
+      // 消息已经提交进这一轮：上层不能拿原文重发，否则会话里会出现多条相同用户消息（H10）。
+      wrapped.submitted = true
       throw wrapped
     }
     return result

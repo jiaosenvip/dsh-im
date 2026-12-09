@@ -85,6 +85,15 @@ function ackInfo(ack) {
   return { ackErrcode: ack?.errcode ?? null, reqId: ack?.headers?.req_id ?? null }
 }
 
+/** SDK 在 errcode 非 0 时 reject 的是裸 frame（没有 message），统一转成人能读的错误。 */
+function describeError(error) {
+  if (error && typeof error === 'object' && error.errcode !== undefined) {
+    const detail = error.errmsg ?? error.message
+    return 'errcode=' + error.errcode + (detail ? ' ' + detail : '')
+  }
+  return describeError(error)
+}
+
 /**
  * 企业微信智能机器人：长连接收发、流式进度气泡、主动推送/被动回复降级。
  * @param options - 凭据、消息回调、进度与轮换配置。
@@ -115,27 +124,41 @@ export function start({ botId, secret, onMessage, logger, onEvent, progress = tr
     logger?.error?.('[dsh-im/wecom] ' + (error?.message ?? error))
     // 所有连接错误（secret 错误、断线重连失败等）都上报：配置页能看到失败原因，
     // 而不是保存凭据后一直停在「正在连接…」。
-    onEvent?.({ event: 'wecom-error', message: String(error?.message ?? error) })
+    onEvent?.({ event: 'wecom-error', message: describeError(error) })
     // SDK 重连达到上限后只会抛这一种错误，之后不再自己重连。
-    if (error?.name === 'WSReconnectExhaustedError') {
-      onEvent?.({ event: 'wecom-reconnect-exhausted', message: String(error?.message ?? error) })
+    // 认证失败（secret 错/机器人被解绑）也会永久停止重连，只认 ReconnectExhausted 会让通道静默死亡。
+    if (error?.name === 'WSReconnectExhaustedError' || error?.name === 'WSAuthFailureError') {
+      const event = error?.name === 'WSAuthFailureError' ? 'wecom-auth-failed' : 'wecom-reconnect-exhausted'
+      onEvent?.({ event, message: describeError(error) })
       exhausted = true
     }
   })
 
   /** 主动推送（aibot_send_msg）：不依赖回调帧，也不受被动回复窗口限制。 */
+  /** 主动推送：返回已成功发送的分片数；失败时抛带 sent/sentChars 的错误，供上层只补剩余部分。 */
   async function push(channel, chunks) {
+    let sent = 0
     for (const chunk of chunks) {
-      const ack = await client.sendMessage(channel, { msgtype: 'markdown', markdown: { content: chunk } })
-      onEvent?.({ event: 'wecom-reply', via: 'push', bytes: Buffer.byteLength(chunk), chat: 'wecom:' + channel, ...ackInfo(ack) })
+      try {
+        const ack = await client.sendMessage(channel, { msgtype: 'markdown', markdown: { content: chunk } })
+        sent += 1
+        onEvent?.({ event: 'wecom-reply', via: 'push', bytes: Buffer.byteLength(chunk), chat: 'wecom:' + channel, ...ackInfo(ack) })
+      } catch (error) {
+        const wrapped = new Error(describeError(error))
+        wrapped.sent = sent
+        wrapped.sentChars = chunks.slice(0, sent).join('').length
+        throw wrapped
+      }
     }
+    return sent
   }
 
   client.on('message', (frame) => {
     const body = frame?.body ?? {}
     const chatId = body.chattype === 'group' ? body.chatid : body.from?.userid
     // 群聊回调保留触发时 @机器人 的前缀，这里剥掉。
-    const text = (body.chattype === 'group' ? textOf(body).replace(/^\s*@\S+(?:\s+|$)/u, '') : textOf(body)).trim()
+    // 群里可能先 @ 了别人再 @ 机器人：连续剥所有前导 @token（名字含空格仍需平台侧显示名，暂保留已知限制）。
+    const text = (body.chattype === 'group' ? textOf(body).replace(/^(?:\s*@[^\s@]+(?:\s+|$))+/u, '') : textOf(body)).trim()
     if (!chatId) return
     // 图片/文件/视频没有文字：静默 return 的话用户永远等不到回复，
     // 排查时还会被误判成「通道挂了」。明确回一句不支持。
@@ -198,7 +221,7 @@ export function start({ botId, secret, onMessage, logger, onEvent, progress = tr
         streamOpen = false
         stopTicker()
         logger?.warn?.('[dsh-im/wecom] 进度气泡刷新失败：' + (error?.message ?? error))
-        onEvent?.({ event: 'wecom-progress-error', message: String(error?.message ?? error) })
+        onEvent?.({ event: 'wecom-progress-error', message: describeError(error) })
       }
     }
 
@@ -220,7 +243,7 @@ export function start({ botId, secret, onMessage, logger, onEvent, progress = tr
       } catch (error) {
         streamOpen = false
         logger?.warn?.('[dsh-im/wecom] 进度气泡开启失败：' + (error?.message ?? error))
-        onEvent?.({ event: 'wecom-progress-error', message: String(error?.message ?? error) })
+        onEvent?.({ event: 'wecom-progress-error', message: describeError(error) })
       }
     }
 
@@ -264,7 +287,7 @@ export function start({ botId, secret, onMessage, logger, onEvent, progress = tr
           onEvent?.({ event: 'wecom-bubble-rotate', mode: 'push', elapsedMs: Date.now() - startedAt })
         }
       } catch (error) {
-        onEvent?.({ event: 'wecom-bubble-rotate-error', message: String(error?.message ?? error) })
+        onEvent?.({ event: 'wecom-bubble-rotate-error', message: describeError(error) })
       } finally {
         rotating = false
       }
@@ -291,18 +314,29 @@ export function start({ botId, secret, onMessage, logger, onEvent, progress = tr
           return
         } catch (error) {
           streamOpen = false
-          logger?.warn?.('[dsh-im/wecom] 流式结束失败，改走主动推送：' + (error?.message ?? error))
-          onEvent?.({ event: 'wecom-stream-error', message: String(error?.message ?? error) })
+          logger?.warn?.('[dsh-im/wecom] 流式结束失败，改走主动推送：' + describeError(error))
+          onEvent?.({ event: 'wecom-stream-error', message: describeError(error) })
         }
       }
+      // 主动推送到第几片：失败时只补剩下的，绝不把已发出去的重复发一遍。
+      let sent = 0
       try {
-        await push(chatId, chunks)
+        sent = await push(chatId, chunks)
+        return
       } catch (error) {
-        // 主动推送也失败：退回被动回复（依赖回调帧，至少还能送到一条）。
-        logger?.warn?.('[dsh-im/wecom] 主动推送失败，改走被动回复：' + (error?.message ?? error))
-        for (const chunk of chunks) {
+        sent = Number(error?.sent) || 0
+        logger?.warn?.('[dsh-im/wecom] 主动推送失败，改走被动回复：' + describeError(error))
+      }
+      for (const chunk of chunks.slice(sent)) {
+        try {
           const ack = await client.reply(frame, { msgtype: 'markdown', markdown: { content: chunk } })
+          sent += 1
           onEvent?.({ event: 'wecom-reply', via: 'reply', bytes: Buffer.byteLength(chunk), chat: 'wecom:' + chatId, ...ackInfo(ack) })
+        } catch (error) {
+          // 一条回调帧只保证一条被动回复；失败就停，剩余部分交给 outbox 补投。
+          const wrapped = new Error(describeError(error))
+          wrapped.sentChars = chunks.slice(0, sent).join('').length
+          throw wrapped
         }
       }
     }

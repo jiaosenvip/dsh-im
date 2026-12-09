@@ -14,14 +14,18 @@
  */
 
 import { stat, realpath } from 'node:fs/promises'
-import { basename, extname, resolve, sep } from 'node:path'
+import { basename, extname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { fenceRegions } from './markdown.mjs'
+import { insidePath } from './paths.mjs'
 
-const FENCE = /^ {0,3}(`{3,}|~{3,})/
 const INLINE_CODE = /`[^`\n]*`/g
-const LINK = /(!?)\[([^\]\n]*)\]\(([^()\n]+)\)/g
+// 目标允许一层成对括号：Windows 的「报表 (1).xlsx」很常见，旧正则直接漏掉整条链接。
+const LINK = /(!?)\[([^\]\n]*)\]\(((?:[^()\n]|\([^()\n]*\))+)\)/g
 const PLACEHOLDER = /[<>{}$*?]/
 const ABSOLUTE = /^(?:[A-Za-z]:[\\/]|\\\\|\\|\/)/
+// markdown 链接的 title 后缀（ "标题" / '标题' / (标题)）不是路径的一部分。
+const TITLE_SUFFIX = /\s+(?:"[^"]*"|'[^']*'|\([^)]*\))\s*$/
 
 /** 允许自动发送的扩展名：文档、表格、图片、压缩包、常见脚本与网页。 */
 export const DEFAULT_EXTS = new Set([
@@ -34,14 +38,6 @@ export const DEFAULT_EXTS = new Set([
 
 const isWindows = () => process.platform === 'win32'
 
-/** 目标是否落在 base 之内；Windows 路径大小写不敏感，比较前统一折叠。 */
-function insidePath(base, target) {
-  const norm = (value) => (isWindows() ? value.toLowerCase() : value)
-  const b = norm(base)
-  const t = norm(target)
-  return t === b || t.startsWith(b.endsWith(sep) ? b : b + sep)
-}
-
 /**
  * 校验一个链接目标。返回 { ok: true, path } 或 { ok: false, reason }。
  * reason 用于 trace，方便事后对账「为什么这条没发」。
@@ -50,8 +46,12 @@ async function validate(target, roots, exts, maxBytes) {
   let raw = String(target).trim()
   const angle = /^<(.+)>$/.exec(raw)
   if (angle) raw = angle[1].trim()
+  raw = raw.replace(TITLE_SUFFIX, '').trim()
   if (/^file:\/\//i.test(raw)) {
     try { raw = fileURLToPath(raw) } catch { return { ok: false, reason: 'bad-url' } }
+  } else if (/%[0-9A-Fa-f]{2}/.test(raw)) {
+    // 裸路径里的 %20 等转义：解码后再校验（file:// 已由 fileURLToPath 负责）。
+    try { raw = decodeURIComponent(raw) } catch { /* 解码失败按原样处理 */ }
   }
   if (!raw || PLACEHOLDER.test(raw)) return { ok: false, reason: 'placeholder' }
   if (!ABSOLUTE.test(raw)) return { ok: false, reason: 'not-absolute' }
@@ -89,17 +89,10 @@ export async function extractFileLinks(text, options = {}) {
 
   const lines = source.split(/\r?\n/)
   const candidates = []
-  let fence = null
+  const { skip } = fenceRegions(lines)
   for (let index = 0; index < lines.length; index += 1) {
+    if (skip.has(index)) continue
     const line = lines[index]
-    const fenceMatch = FENCE.exec(line)
-    if (fenceMatch) {
-      const mark = fenceMatch[1][0]
-      if (fence === null) fence = mark
-      else if (fence === mark) fence = null
-      continue
-    }
-    if (fence !== null) continue
     // 行内代码整体换成等长空格再匹配：链接就在代码里的示例不会被提取，索引仍然可用。
     const masked = line.replace(INLINE_CODE, (match) => ' '.repeat(match.length))
     LINK.lastIndex = 0

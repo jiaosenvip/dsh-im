@@ -69,9 +69,11 @@ window.__ModuleLoader__.load({
         if (!qr) return undefined
         let stopped = false
         let timer = null
+        let failures = 0
         const stop = () => { stopped = true; if (timer) { clearTimeout(timer); timer = null } }
         const tick = async () => {
           if (stopped) return
+          setError('')
           try {
             const result = await call('weixin.poll')
             if (stopped) return
@@ -99,7 +101,14 @@ window.__ModuleLoader__.load({
               setStatus(result.status === 'scaned' ? '已扫码，请在手机上确认' : '等待扫码…')
             }
           } catch (e) {
+            failures += 1
             if (!stopped) setError(String(e?.message ?? e))
+            if (failures >= 3) {
+              stop()
+              setQr(null)
+              setStatus('查询登录状态失败，请重新获取二维码')
+              return
+            }
           }
           if (!stopped) timer = setTimeout(tick, 2000)
         }
@@ -244,13 +253,13 @@ window.__ModuleLoader__.load({
           h('li', null, '回到本页填入并点「保存并连接」，状态点变绿、显示「已连接」即接入成功。')) : null,
         h('div', { style: { ...row, marginTop: 10 } },
         // 已配置时 Bot ID 默认显示掩码占位；用户重填才覆盖（掩码不是真 id，不会被提交）。
-          h('input', { style: input, placeholder: 'Bot ID', value: botId || savedBotId, onChange: (event) => setBotId(event.target.value) }),
+          h('input', { style: input, placeholder: savedBotId ? savedBotId + '（已保存，留空沿用）' : 'Bot ID', value: botId, onChange: (event) => setBotId(event.target.value) }),
           h('input', { style: input, placeholder: configured ? 'Secret 已保存，输入可更换' : 'Secret', type: 'password', value: secret, onChange: (event) => setSecret(event.target.value) })),
         // 微信式单一主按钮：连接中显示「退出登录」；退出后凭据仍在，输入框显示掩码、按钮变「重新登录」；
         // 用户在输入框重填凭据时按钮变「保存并连接」。三种状态不并列出现。
         h('div', { style: row },
           editing || !configured
-            ? h('button', { style: button, onClick: save, disabled: !botId || !secret }, '保存并连接')
+            ? h('button', { style: button, onClick: save, disabled: !secret || (!configured && !botId) }, '保存并连接')
             : enabled
               ? h('button', { style: button, onClick: stop }, '退出登录')
               : h('button', { style: button, onClick: enable }, '重新登录')),

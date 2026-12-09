@@ -1,5 +1,5 @@
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
-import { readFileSync } from 'node:fs'
+import { readFileSync, renameSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 
@@ -46,10 +46,14 @@ const DEFAULTS = Object.freeze({
   extraSendDirs: [],
 })
 
+// 本实例是否成功读过一次好配置：运行期损坏时保留上次快照，别用默认值把通道停掉（M16）。
+let sawGoodConfig = false
+
 export async function loadConfig() {
   const path = configPath()
   try {
     const parsed = JSON.parse(await readFile(path, 'utf8'))
+    sawGoodConfig = true
     return {
       ...structuredClone(DEFAULTS),
       ...parsed,
@@ -63,6 +67,8 @@ export async function loadConfig() {
     // 读文件本身出错（Windows 上 rename/占用导致的 EPERM、EBUSY 很常见）必须原样保留：
     // 那时候内容还是好的，挪走等于把用户的 token 和配置弄丢。
     if (error instanceof SyntaxError) {
+      // 运行期损坏：抛错让 reconcile 保留上一次成功配置；首次加载才改名并用默认值继续。
+      if (sawGoodConfig) throw new Error('config.json 解析失败，已保留上次配置：' + path)
       try { await rename(path, path + '.corrupt-' + Date.now()) } catch { /* 原文件可能已不可读 */ }
       return structuredClone(DEFAULTS)
     }
@@ -108,7 +114,13 @@ export function loadSessions() {
   try {
     const parsed = JSON.parse(readFileSync(sessionsPath(), 'utf8'))
     return parsed && typeof parsed === 'object' ? parsed : {}
-  } catch { return {} }
+  } catch (error) {
+    if (error?.code !== 'ENOENT') {
+      // 文件损坏时先备份再返回空表，避免 recordSession 静默覆盖历史绑定（M17）。
+      try { renameSync(sessionsPath(), sessionsPath() + '.corrupt-' + Date.now()) } catch { /* 备份失败也要继续 */ }
+    }
+    return {}
+  }
 }
 
 // 「读整份 → 改一条 → 整份写回」：多个聊天同时发第一条消息时会丢绑定，

@@ -1,11 +1,15 @@
 #!/usr/bin/env node
 /** dsh-im 的命令行：所有配置都能在配置页里改，这里用于无界面环境或脚本化。 */
 import { existsSync, statSync } from 'node:fs'
+import { createRequire } from 'node:module'
 import { resolve } from 'node:path'
 import { configPath, loadConfig, mutateConfig, parseModelSpec } from '../src/config.mjs'
 import { beginLogin, pollLogin } from '../src/channels/weixin.mjs'
 
-const VERSION = '0.10.0'
+const require = createRequire(import.meta.url)
+const VERSION = (() => {
+  try { return String(require('../package.json').version) } catch { return '0.0.0' }
+})()
 
 function usage() {
   console.log([

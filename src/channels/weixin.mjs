@@ -1,6 +1,11 @@
 import { createCipheriv, createHash, randomBytes, randomUUID } from 'node:crypto'
+import { createRequire } from 'node:module'
 
 const DEFAULT_BASE_URL = 'https://ilinkai.weixin.qq.com/'
+const require = createRequire(import.meta.url)
+const PKG_VERSION = (() => {
+  try { return String(require('../package.json').version) } catch { return '0.11.0' }
+})()
 const BOT_TYPE = '3'
 const CLIENT_VERSION = String((2 << 16) | (4 << 8) | 6)
 const PROTOCOL_VERSION = '2.4.6'
@@ -105,13 +110,15 @@ function textOf(message) {
 export function splitText(text, max = MAX_CHARS) {
   const source = String(text ?? '').trim()
   const points = Array.from(source)
-  if (points.length <= max) return points.length ? [source] : []
+  // 公开函数：max 传 0/负数/NaN 时不能退化成死循环。
+  const limit = Number.isFinite(max) && max > 0 ? Math.floor(max) : MAX_CHARS
+  if (points.length <= limit) return points.length ? [source] : []
   const chunks = []
   let start = 0
-  while (points.length - start > max) {
-    let width = max
+  while (points.length - start > limit) {
+    let width = limit
     // 在窗口内从后往前找换行，找不到就硬切。
-    for (let i = start + max; i > start + Math.floor(max * 0.6); i -= 1) {
+    for (let i = start + limit; i > start + Math.floor(limit * 0.6); i -= 1) {
       if (points[i - 1] === '\n') { width = i - start; break }
     }
     chunks.push(points.slice(start, start + width).join(''))
@@ -150,6 +157,8 @@ export async function send({ token, baseUrl, to, text, contextToken }) {
         break
       } catch (error) {
         lastError = error
+        // 告诉调用方已经成功发出前 index 片：补投时只发剩余部分，避免整段重发。
+        if (error && typeof error === 'object') error.sentChars = chunks.slice(0, index).join('').length
         // 令牌失效/参数错误重试没用，直接抛给上层。
         if (error?.fatal === true || String(error?.code) === '-14' || String(error?.code) === '-1') throw error
         // -2 是限流 / 主动消息配额拒绝：立刻重试只会继续撞墙，交给上层长退避并落盘补投。

@@ -316,7 +316,7 @@ await leakHarness.ask({ chatKey: 'weixin:leak-smoke', text: '在吗', onSlowStar
 await new Promise((resolve) => setTimeout(resolve, 500))
 assert.equal(leakedSlowStart, 0, 'ask 早已返回，慢启动定时器却还在，会给用户补发一条假提示')
 
-console.log('ok  route=' + route + ' slots=' + registrations.map((r) => r.name).join(',') + ' busy=' + dsBusyEnter())
+console.log('progress  route=' + route + ' slots=' + registrations.map((r) => r.name).join(',') + ' busy=' + dsBusyEnter())
 
 
 // 10. 文件投递路径校验：工作区 + extraSendDirs 都应放行，工作区外的其它目录应拦截。
@@ -644,3 +644,79 @@ console.log('ok  route=' + route + ' slots=' + registrations.map((r) => r.name).
   assert.deepEqual(fencedLoose.targets, [], '代码块里的示例不该被当成附件')
   assert.ok(fencedLoose.content.includes('[[file:'), '代码块里的示例被误删')
 }
+
+// 18. 回归：文件边界的四类失效（2026-12-09 排查）。
+{
+  const { extractFileLinks } = await import('../src/filelinks.mjs')
+  const { extractFileMarkers, extractLooseFileMarkers } = await import('../src/filemarks.mjs')
+  const { mkdir, writeFile } = await import('node:fs/promises')
+  const work = await mkdtemp(join(tmpdir(), 'dsh-im-boundary-'))
+  await mkdir(join(work, 'sub (1)'), { recursive: true })
+  const paren = join(work, 'sub (1)', '报表 (1).xlsx')
+  const space = join(work, '带 空格.xlsx')
+  await writeFile(paren, 'x')
+  await writeFile(space, 'x')
+  const tick = String.fromCharCode(96)
+
+  // 18a. 文件名含括号（Windows 下载副本很常见）。
+  const p1 = await extractFileLinks('[报表](' + paren + ')', { roots: [work] })
+  assert.deepEqual(p1.targets, [paren], '含括号的文件名应被识别')
+
+  // 18b. markdown title 后缀不是路径。
+  const p2 = await extractFileLinks('[报表](' + space + ' "标题")', { roots: [work] })
+  assert.deepEqual(p2.targets, [space], '链接 title 不应被当成路径')
+
+  // 18c. 裸路径里的 %20 解码。
+  const encoded = join(work, '带%20空格.xlsx')
+  const p3 = await extractFileLinks('[报表](' + encoded + ')', { roots: [work] })
+  assert.deepEqual(p3.targets, [space], '%20 应解码后再校验')
+
+  // 18d. 列表内 4 空格缩进的围栏：围栏内链接不提取，围栏外提取。
+  const fenceCase = '- 示例：\n    ' + tick.repeat(3) + '\n    [a](' + space + ')\n    ' + tick.repeat(3) + '\n[b](' + paren + ')'
+  const p4 = await extractFileLinks(fenceCase, { roots: [work] })
+  assert.deepEqual(p4.targets, [paren], '围栏内的链接不该被发送')
+
+  // 18e. 未闭合围栏里的 [[file:]] 不能原样发给用户。
+  const unclosed = tick.repeat(3) + '\n[[file:' + space + ']]'
+  const loose = extractLooseFileMarkers(unclosed)
+  assert.equal(loose.content.includes('[['), false, '未闭合围栏里的标记不能原样发给用户')
+  assert.deepEqual(loose.targets, [], '未闭合围栏里的标记不应当成真实文件')
+  const strict = extractFileMarkers(unclosed)
+  assert.equal(strict.content.includes('[['), false, '未闭合围栏里的标记行应被移除')
+
+  // 18f. Windows 大小写：同一文件用小写盘符/目录也应识别。
+  if (process.platform === 'win32') {
+    const lower = join(work.toLowerCase(), '带 空格.xlsx')
+    const p5 = await extractFileLinks('[报表](<' + lower + '>)', { roots: [work] })
+    assert.equal(p5.targets.length, 1, '小写盘符路径应被识别')
+  }
+}
+
+// 19. 回归：pending 记录带令牌，并发轮次不会互相清掉。
+{
+  const { markPendingTurn, clearPendingTurn, loadPendingTurns } = await import('../src/plugin.mjs')
+  const token = markPendingTurn({ chatKey: 'weixin:token-smoke', channel: 'weixin' })
+  assert.ok(token, 'markPendingTurn 应返回令牌')
+  clearPendingTurn('weixin:token-smoke', 'other-token')
+  assert.equal(loadPendingTurns().some((item) => item.chatKey === 'weixin:token-smoke'), true, '令牌不匹配不应删除')
+  clearPendingTurn('weixin:token-smoke', token)
+  assert.equal(loadPendingTurns().some((item) => item.chatKey === 'weixin:token-smoke'), false, '令牌匹配应删除')
+}
+
+// 20. 回归：配置页接口的入参校验与 CLI 版本一致性。
+{
+  const { createHandler } = await import('../src/api.mjs')
+  let saved = null
+  const handler = createHandler({ saveChannelModel: async (channel, model) => { saved = { channel, model } } })
+  await assert.rejects(() => handler('channel.model', { channel: 'weixin', model: 'not-a-model' }), /provider\/model/)
+  await handler('channel.model', { channel: 'weixin', model: 'deepseek/deepseek-flash' })
+  assert.deepEqual(saved, { channel: 'weixin', model: 'deepseek/deepseek-flash' })
+  await assert.rejects(() => handler('wecom.save', { botId: 'abcd****x', secret: 's' }), /掩码/)
+
+  const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
+  const cli = readFileSync(new URL('../bin/cli.mjs', import.meta.url), 'utf8')
+  assert.ok(cli.includes("require('../package.json').version"), 'CLI 版本应读取 package.json')
+  assert.equal(pkg.name, 'dsh-im')
+}
+
+console.log('ok  all tests passed')
