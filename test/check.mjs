@@ -590,3 +590,57 @@ console.log('ok  route=' + route + ' slots=' + registrations.map((r) => r.name).
   await settle()
   assert.equal(renamed.calls.refresh, 0, '用户在别处改的名字被 IM 的自动标题覆盖了')
 }
+
+// 17. 文件链接兜底：模型没写 [[file:]]、只把成果写成 markdown 链接时，插件也要发文件消息。
+{
+  const { extractFileLinks } = await import('../src/filelinks.mjs')
+  const { mkdir, writeFile } = await import('node:fs/promises')
+
+  const work = await mkdtemp(join(tmpdir(), 'dsh-im-links-'))
+  const outside = await mkdtemp(join(tmpdir(), 'dsh-im-outside-'))
+  await mkdir(join(work, 'out'), { recursive: true })
+  await writeFile(join(work, 'out', '报表.xlsx'), 'x')
+  await writeFile(join(work, 'out', 'note.log'), 'x')
+  await writeFile(join(outside, 'secret.xlsx'), 'x')
+  const link = (name) => join(work, 'out', name)
+
+  // 17a. 正常链接：提取成附件，正文里的链接换成文字。
+  const normal = await extractFileLinks('表做好了：\n[报表](' + link('报表.xlsx') + ')\n直接打开即可。', { roots: [work] })
+  assert.deepEqual(normal.targets, [link('报表.xlsx')], 'markdown 链接没有被提取')
+  assert.equal(normal.content.includes(']('), false, '正文里仍残留 markdown 链接')
+  assert.ok(normal.content.includes('报表'), '链接文字被整个删掉了')
+
+  // 17b. 围栏代码块与行内代码里的链接不处理（那通常是文档示例）。
+  const fenced = await extractFileLinks('```\n[报表](' + link('报表.xlsx') + ')\n```\n行内：`[报表](' + link('报表.xlsx') + ')`')
+  assert.deepEqual(fenced.targets, [], '代码块里的示例被当成真实文件')
+  assert.ok(fenced.content.includes(']('), '代码块里的示例被改写了')
+
+  // 17c. 不存在 / 工作区外 / 扩展名不在白名单：跳过并给出原因。
+  const skipped = await extractFileLinks(
+    '[没了](' + link('nope.xlsx') + ') [外面](' + join(outside, 'secret.xlsx') + ') [日志](' + link('note.log') + ')',
+    { roots: [work] },
+  )
+  assert.deepEqual(skipped.targets, [])
+  assert.deepEqual(skipped.skipped.map((item) => item.reason), ['missing', 'outside', 'extension'])
+
+  // 17d. 同一文件出现两次：附件只发一份，正文两处都换成文字。
+  const dup = await extractFileLinks('[报表](' + link('报表.xlsx') + ') 又见 [报表](' + link('报表.xlsx') + ')', { roots: [work] })
+  assert.deepEqual(dup.targets, [link('报表.xlsx')])
+  assert.equal(dup.content.includes(']('), false)
+
+  // 17e. 单轮上限：超额链接不发送，正文里的链接原样保留。
+  for (const name of ['a.xlsx', 'b.xlsx', 'c.xlsx']) await writeFile(link(name), 'x')
+  const many = ['a.xlsx', 'b.xlsx', 'c.xlsx'].map((name) => '[' + name + '](' + link(name) + ')').join(' ')
+  const limited = await extractFileLinks(many, { roots: [work], limit: 1 })
+  assert.equal(limited.targets.length, 1, 'limit 没有生效')
+  assert.ok(limited.content.includes(']('), '超额链接不该被改写')
+
+  // 17f. 行内残留的 [[file:...]] 不能原样发给用户；围栏代码块里的示例保留。
+  const { extractLooseFileMarkers } = await import('../src/filemarks.mjs')
+  const loose = extractLooseFileMarkers('文件见下 [[file:' + link('报表.xlsx') + ']] 以及 [[file:' + link('a.xlsx') + ']]')
+  assert.deepEqual(loose.targets, [link('报表.xlsx'), link('a.xlsx')])
+  assert.equal(loose.content.includes('[['), false, '行内标记残留在了正文里')
+  const fencedLoose = extractLooseFileMarkers('```\n[[file:' + link('报表.xlsx') + ']]\n```')
+  assert.deepEqual(fencedLoose.targets, [], '代码块里的示例不该被当成附件')
+  assert.ok(fencedLoose.content.includes('[[file:'), '代码块里的示例被误删')
+}

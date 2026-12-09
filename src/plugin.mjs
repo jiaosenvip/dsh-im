@@ -6,7 +6,8 @@ import { appendFileSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSy
 import { realpath, stat } from 'node:fs/promises'
 import { basename, join, resolve, sep } from 'node:path'
 import { channelOf, chatIdOf, dataDir, dsBusyEnter, loadConfig, loadSessions, mutateConfig, parseModelSpec, recordSession } from './config.mjs'
-import { extractFileMarkers } from './filemarks.mjs'
+import { extractFileMarkers, extractLooseFileMarkers } from './filemarks.mjs'
+import { extractFileLinks } from './filelinks.mjs'
 import { COMMANDS, installApi } from './api.mjs'
 import { createHarness } from './session.mjs'
 import * as weixin from './channels/weixin.mjs'
@@ -719,6 +720,15 @@ export function apply(ctx) {
     return '未识别的命令：/' + command.name + '\n\n' + HELP
   }
 
+  /** 允许发送文件的根目录：工作区 + 配置里的额外放行目录。 */
+  function sendRoots() {
+    const root = resolve(snapshot.cwd ?? process.cwd())
+    const extra = (Array.isArray(snapshot.extraSendDirs) ? snapshot.extraSendDirs : [])
+      .filter((item) => typeof item === 'string' && item.trim())
+      .map((item) => resolve(item.trim()))
+    return [root, ...extra]
+  }
+
   /**
    * /file <路径>：把工作区内的文件通过当前通道发出去。
    * options.quiet = true 时只记日志、不往聊天里发提示（自动附件用），
@@ -745,10 +755,7 @@ export function apply(ctx) {
       const insidePath = (base, target) => target === base || target.startsWith(base.endsWith(sep) ? base : base + sep)
       // 工作区之外的常用归档目录（桌面等）常常是成果文件真正的落点，
       // 只认工作区会让这些文件发不出去，因此在配置里额外放行若干目录。
-      const extraRoots = (Array.isArray(snapshot.extraSendDirs) ? snapshot.extraSendDirs : [])
-        .filter((item) => typeof item === 'string' && item.trim())
-        .map((item) => resolve(item.trim()))
-      const allowedRoots = [root, ...extraRoots]
+      const allowedRoots = sendRoots()
       if (!allowedRoots.some((base) => insidePath(base, filePath))) {
         trace({ event: 'file-blocked', chat: chatKey, target: String(args).slice(0, 200) })
         await notify('只能发送工作区内的文件。')
@@ -760,8 +767,8 @@ export function apply(ctx) {
       try {
         const realFile = await realpath(filePath)
         const realAllowed = await Promise.all([
-          realpath(root),
-          ...extraRoots.map((base) => realpath(base).catch(() => base)),
+          realpath(allowedRoots[0]),
+          ...allowedRoots.slice(1).map((base) => realpath(base).catch(() => base)),
         ])
         if (!realAllowed.some((base) => insidePath(base, realFile))) {
           trace({ event: 'file-blocked-link', chat: chatKey, target: String(args).slice(0, 200) })
@@ -1153,7 +1160,47 @@ export function apply(ctx) {
       ? { content: reply.content, targets: [] }
       : extractFileMarkers(reply.content)
     const attachments = extracted.targets
-    const body = extracted.content
+    let body = extracted.content
+    if (!command) {
+      // 兜底：行内写法的 [[file:...]] 也不能让用户看到；路径有效的顺带当附件发。
+      const loose = extractLooseFileMarkers(body)
+      if (loose.targets.length) {
+        const uploadRoot = sendRoots()[0]
+        const seen = new Set(attachments.map((item) => item.toLowerCase()))
+        for (const target of loose.targets) {
+          const absolute = resolve(uploadRoot, target)
+          const key = absolute.toLowerCase()
+          if (seen.has(key)) continue
+          seen.add(key)
+          attachments.push(absolute)
+        }
+        body = loose.content
+        trace({ event: 'file-inline-markers', chat: chatKey, count: loose.targets.length })
+      }
+    }
+    // 通道侧兜底：模型没写标记、只把成果写成 markdown 链接时，这里也把
+    // 链接换成文件消息，免得用户收到点不开的本地路径（只认允许目录内的真实文件）。
+    if (!command) {
+      try {
+        const linked = await extractFileLinks(body, { roots: sendRoots() })
+        if (linked.targets.length) {
+          const seen = new Set(attachments.map((item) => item.toLowerCase()))
+          for (const target of linked.targets) {
+            const key = target.toLowerCase()
+            if (seen.has(key)) continue
+            seen.add(key)
+            attachments.push(target)
+          }
+          body = linked.content
+          trace({ event: 'file-links', chat: chatKey, count: linked.targets.length })
+        }
+        for (const item of linked.skipped.slice(0, 5)) {
+          trace({ event: 'file-link-skipped', chat: chatKey, target: String(item.target).slice(0, 200), reason: item.reason })
+        }
+      } catch (error) {
+        trace({ event: 'file-links-error', chat: chatKey, message: String(error?.message ?? error).slice(0, 200) })
+      }
+    }
     const finalContent = attachments.length && !body ? '📎 文件见下' : body
     try {
       // 空内容（比如失败已经单独提示过）就不要发一条空白消息。

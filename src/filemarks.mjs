@@ -56,3 +56,40 @@ export function extractFileMarkers(text) {
   const content = kept.join('\n').replace(/\n{3,}/g, '\n\n').trim()
   return { content, targets }
 }
+
+/**
+ * 兜底：正文里残留的 [[file:...]]（多为行内写法，extractFileMarkers 只认独占行）
+ * 也不能原样发给用户——用户明确要求对话里不要出现 [[]]。
+ * 围栏代码块内的内容视为代码示例，保持原样；其余位置一律移除并收集目标。
+ *
+ * @param {string} text
+ * @returns {{ content: string, targets: string[] }}
+ */
+export function extractLooseFileMarkers(text) {
+  const lines = String(text ?? '').split(/\r?\n/)
+  const targets = []
+  const kept = []
+  let fence = null
+  for (const line of lines) {
+    const fenceMatch = FENCE.exec(line)
+    if (fenceMatch) {
+      const mark = fenceMatch[1][0]
+      if (fence === null) fence = mark
+      else if (fence === mark) fence = null
+      kept.push(line)
+      continue
+    }
+    if (fence !== null) {
+      kept.push(line)
+      continue
+    }
+    const cleaned = line.replace(/\[\[file:([^\]\r\n]+)\]\]/g, (match, raw) => {
+      const target = String(raw).trim()
+      if (target && !PLACEHOLDER.test(target) && !targets.includes(target)) targets.push(target)
+      return ''
+    }).trimEnd()
+    kept.push(cleaned)
+  }
+  const content = kept.join('\n').replace(/\n{3,}/g, '\n\n').trim()
+  return { content, targets }
+}
