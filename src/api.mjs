@@ -10,7 +10,7 @@ const ROUTE = '/plugins/dsh-im/api'
 export const COMMANDS = [
   { cmd: '/help', desc: '查看命令列表' },
   { cmd: '/status', desc: '通道、会话、模型、上下文、工作区' },
-  { cmd: '/history', desc: '会话总结与运行状态' },
+  { cmd: '/history [轮数]', desc: '按轮次总结会话；/history 5 看最近 5 轮' },
   { cmd: '/sessions', desc: '列出会话；/s <序号> 关联到该会话' },
   { cmd: '/new [标题]', desc: '立刻新开会话（/reset 同义）；带标题则用它（如 /new 历史研究）' },
   { cmd: '/models', desc: '列出模型；/models <序号> 或 <provider/model> 切换' },

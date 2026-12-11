@@ -382,6 +382,42 @@ export function createHarness(ctx, {
     try { return await invoke('state', { sessionId }, { timeoutMs: 10_000 }) } catch { return undefined }
   }
 
+  /** 一轮结束后要补发的文本：按顺序取「带文字」的助手消息。 */
+  function assistantTexts(page) {
+    return (page?.records ?? [])
+      .map((record) => record?.event)
+      .filter((event) => event?.type === 'assistant/message')
+      .map((event) => textOfMessage(event?.data?.message))
+      .filter(Boolean)
+  }
+
+  /**
+   * 绑定到一个正在运行的会话后，接续这一轮：等 state 变空闲，再取这一轮最后一条助手回复。
+   * 不挂事件等待者（否则会和后续消息抢 turn/start），也不接「已经有等待者」的轮次——
+   * 那种轮次由 ask() 自己回复，再接一次会让用户收到两条一样的消息。
+   * @returns {Promise<{ text: string, reason: string }>}
+   */
+  async function watchCurrentTurn(sessionId, { capMs = 12 * 60 * 60 * 1000, pollMs = 5_000, isCancelled = () => false } = {}) {
+    if ((waiters.get(sessionId)?.size ?? 0) > 0) return { text: '', reason: 'has-waiter' }
+    const first = await state(sessionId)
+    if (!first) return { text: '', reason: 'unknown' }
+    if (first.running !== true) return { text: '', reason: 'idle' }
+    // 用条数而不是时间戳判断「有没有新回复」：同文不同时的两条回复也能区分开。
+    const before = assistantTexts(await history(sessionId, { maxMessages: 30 }).catch(() => null)).length
+    const deadline = Date.now() + capMs
+    while (Date.now() < deadline) {
+      if (isCancelled()) return { text: '', reason: 'cancelled' }
+      await new Promise((resolve) => setTimeout(resolve, pollMs))
+      const current = await state(sessionId)
+      // 查询失败（undefined）不能当成「已结束」：那样会把上一轮的旧回复当成本轮结果重发。
+      if (!current || current.running === true) continue
+      const texts = assistantTexts(await history(sessionId, { maxMessages: 30 }).catch(() => null))
+      if (texts.length > before) return { text: texts.pop(), reason: 'ended' }
+      return { text: '', reason: 'ended-empty' }
+    }
+    return { text: '', reason: 'timeout' }
+  }
+
   async function projections(sessionId) {
     try { return await invoke('projections', { sessionId }, { timeoutMs: 15_000 }) } catch { return undefined }
   }
@@ -723,7 +759,7 @@ export function createHarness(ctx, {
   }
 
   return {
-    ask, greet, awaitLateReply, newSession, modelCatalog, selectModel, state, projections, status, title, rename, listSessions, history, bind, boundChats, progressOf,
+    ask, greet, awaitLateReply, watchCurrentTurn, newSession, modelCatalog, selectModel, state, projections, status, title, rename, listSessions, history, bind, boundChats, progressOf,
     refreshTitle, recordTitle, shouldRefreshTitle, scheduleTitleRefresh, titleState, placeholderTitle,
     writtenTitle,
   }

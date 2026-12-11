@@ -100,17 +100,50 @@ assert.equal(oneLine('x'.repeat(10), 5), 'xxxx…')
 const { dsBusyEnter } = await import('../src/config.mjs')
 assert.ok(['queue', 'steer'].includes(dsBusyEnter()))
 
-// 5b. /history 总结视图。
+// 5b. /history 总结视图：按轮次配对，给最近三轮的完整问答 + 本轮进度。
+//     旧版只取 3 条话题和 1 句回复摘要，用户反馈「看了跟没看一样」（2026-12-11）。
+const { clipText, humanDuration } = await import('../src/plugin.mjs')
+assert.equal(humanDuration(45), '45 秒')
+assert.equal(humanDuration(200), '3 分 20 秒')
+assert.equal(humanDuration(3900), '1 小时 5 分')
+assert.equal(clipText('a'.repeat(10), 5), 'aaaa…')
+assert.equal(clipText('第一行\n\n\n第二行'), '第一行\n\n第二行')
+
 const digest = historySummary({ title: '问候', running: true, queued: 1, messages: [
   { role: '我', text: '帮我看看天气', time: Date.parse('2026-11-26T23:40:00+08:00') },
-  { role: '助手', text: '今天晴', time: Date.parse('2026-11-26T23:41:00+08:00') },
-] })
+  { role: '助手', text: '今天晴，最高 30 度', time: Date.parse('2026-11-26T23:41:00+08:00') },
+], model: 'deepseek/deepseek-flash', percent: 18, actions: ['Bash：查天气'], now: Date.parse('2026-11-26T23:42:00+08:00') })
 assert.ok(digest.includes('会话：问候'))
-assert.ok(digest.includes('状态：进行中 · 排队 1 条'))
-assert.ok(digest.includes('近期话题：帮我看看天气'))
-assert.ok(digest.includes('最近回复：今天晴'))
+assert.ok(digest.includes('状态：进行中 · 排队 1 条 · 已跑 2 分 0 秒'))
+assert.ok(digest.includes('模型：deepseek/deepseek-flash · 上下文 18%'))
+assert.ok(digest.includes('本轮正在做：'))
+assert.ok(digest.includes('Bash：查天气'))
+assert.ok(digest.includes('最近 1 轮：'))
+assert.ok(digest.includes('你：帮我看看天气'))
+assert.ok(digest.includes('助手：今天晴，最高 30 度'))
 assert.ok(digest.includes('进度：正在执行'))
+// 多轮配对：只保留最近三轮，每轮配自己的最后一条助手回复。
+const multi = historySummary({ messages: [
+  { role: '我', text: '第一问', time: 1 }, { role: '助手', text: '第一答', time: 2 },
+  { role: '我', text: '第二问', time: 3 }, { role: '助手', text: '第二答', time: 4 },
+  { role: '我', text: '第三问', time: 5 }, { role: '助手', text: '中间过程', time: 6 },
+  { role: '助手', text: '第三答', time: 7 },
+  { role: '我', text: '第四问', time: 8 }, { role: '助手', text: '第四答', time: 9 },
+] })
+assert.ok(!multi.includes('第一问'), '超过三轮的旧对话不该再出现')
+assert.ok(multi.includes('第四问') && multi.includes('第四答'))
+assert.ok(multi.includes('第三问') && multi.includes('第三答') && !multi.includes('中间过程'), '多轮配对取错了助手消息')
 assert.ok(historySummary({ messages: [] }).includes('还没有对话记录'))
+// /history 5：可指定轮数，上限 6，避免一条消息刷屏。
+const sixRounds = []
+for (let i = 1; i <= 6; i += 1) {
+  sixRounds.push({ role: '我', text: '问' + i, time: i * 2 })
+  sixRounds.push({ role: '助手', text: '答' + i, time: i * 2 + 1 })
+}
+const fiveRounds = historySummary({ messages: sixRounds, maxTurns: 5 })
+assert.ok(fiveRounds.includes('最近 5 轮：'))
+assert.ok(fiveRounds.includes('问2') && !fiveRounds.includes('问1'), '轮数参数没生效，或者多带了更早的轮次')
+assert.ok(historySummary({ messages: sixRounds, maxTurns: 99 }).includes('最近 6 轮：'), '轮数上限应被夹到 6')
 
 // 6. 通道默认模型的配置解析。
 const { parseModelSpec } = await import('../src/config.mjs')
@@ -234,6 +267,72 @@ const busyResult = await busyHarness.ask({ chatKey: 'weixin:busy-smoke', text: '
 assert.equal(busySlow, 0, '会话运行中插话不该触发慢启动提示——那种情况根本不会有新一轮 turn/start')
 assert.equal(busyResult.reason, 'timeout', '会话运行中插话应交给回复超时机制')
 assert.ok(busyCalls.includes('prompt'), '运行中插话没有送进会话')
+
+// 9c. 回归：/s 绑定到正在运行的会话后，要接续这一轮并在结束时补发结果。
+//     历史上绑定只切绑定，跑完的回复谁也收不到（2026-12-10 实测：绑定后 turn/end 零推送）。
+const oldReply = { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '上一轮的旧回复' }] } } }
+const newReply = { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '这一轮的新回复' }] } } }
+let followStates = 0
+let followHistory = 0
+const followHarness = createHarness(
+  {
+    typertGateway: {
+      invoke: async ({ method }) => {
+        if (method === 'state') { followStates += 1; return { running: followStates <= 1 } }
+        if (method === 'events') {
+          followHistory += 1
+          return { records: followHistory === 1 ? [{ seq: 1, event: oldReply }] : [{ seq: 1, event: oldReply }, { seq: 2, event: newReply }] }
+        }
+        return {}
+      },
+    },
+    connection: { createPeer: () => ({ dispose() {} }) },
+  },
+  { logger: silent },
+)
+const followed = await followHarness.watchCurrentTurn('session-follow-smoke', { pollMs: 5, capMs: 2_000 })
+assert.equal(followed.reason, 'ended', '运行中的会话没有接续到结束')
+assert.equal(followed.text, '这一轮的新回复', '补发拿错了文本（把上一轮的旧回复当成了本轮结果）')
+
+// 9d. 空闲会话不需要接续，也不能把历史里的旧回复当成新结果发出去。
+const idleHarness = createHarness(
+  { typertGateway: { invoke: async ({ method }) => (method === 'state' ? { running: false } : {}) }, connection: { createPeer: () => ({ dispose() {} }) } },
+  { logger: silent },
+)
+assert.equal((await idleHarness.watchCurrentTurn('session-idle-smoke')).reason, 'idle')
+
+// 9e. 用户绑定后又自己发消息：接续必须能取消，否则同一段回复会发两次。
+const cancelHarness = createHarness(
+  { typertGateway: { invoke: async ({ method }) => (method === 'state' ? { running: true } : {}) }, connection: { createPeer: () => ({ dispose() {} }) } },
+  { logger: silent },
+)
+assert.equal((await cancelHarness.watchCurrentTurn('session-cancel-smoke', { pollMs: 5, capMs: 1_000, isCancelled: () => true })).reason, 'cancelled')
+assert.equal((await cancelHarness.watchCurrentTurn('session-timeout-smoke', { pollMs: 5, capMs: 20 })).reason, 'timeout')
+
+// 9f. 回归：绑定到正在跑的会话不能阻塞 /s 回执。
+//     2026-12-11 实测 /s 1 十多分钟没应答：async 函数直接 return 补发 promise 会被 await 展开。
+//     必须包成 { late, cancel }，回执只等一次 state 查询。
+const { startFollowTurn } = await import('../src/plugin.mjs')
+let resolveLate
+const followIm = {
+  state: async () => ({ running: true }),
+  status: () => ({ sessionId: 'session-follow-s' }),
+  watchCurrentTurn: () => new Promise((resolve) => { resolveLate = resolve }),
+}
+const startedFollow = await Promise.race([
+  startFollowTurn(followIm, 'weixin:follow-s', 'session-follow-s'),
+  new Promise((resolve) => setTimeout(() => resolve('BLOCKED'), 300)),
+])
+assert.notEqual(startedFollow, 'BLOCKED', '绑定到在跑的会话把 /s 回执阻塞了')
+assert.equal(typeof startedFollow?.late?.then, 'function')
+resolveLate({ text: '补发结果', reason: 'ended' })
+assert.equal(await startedFollow.late, '补发结果')
+// 空闲会话不启动接续，也不该去读历史。
+assert.equal(await startFollowTurn({
+  state: async () => ({ running: false }),
+  status: () => null,
+  watchCurrentTurn: () => { throw new Error('空闲会话不该启动接续') },
+}, 'weixin:idle-s', 'session-idle-s'), null)
 
 // 10. 回归：微信文本切分不能切坏 emoji（UTF-16 下标切分会把代理对劈成两个 U+FFFD）。
 const { splitText } = await import('../src/channels/weixin.mjs')
@@ -717,6 +816,16 @@ console.log('progress  route=' + route + ' slots=' + registrations.map((r) => r.
   const cli = readFileSync(new URL('../bin/cli.mjs', import.meta.url), 'utf8')
   assert.ok(cli.includes("require('../package.json').version"), 'CLI 版本应读取 package.json')
   assert.equal(pkg.name, 'dsh-im')
+  // 兼容声明：DSH 拒绝加载插件时先看 engines.dsh；范围写窄了（例如漏掉新版）插件会被整块跳过。
+  // 实测版本必须登记在 compatibility.dshReleases，且 engines.dsh 必须覆盖到它。
+  assert.equal(pkg.engines.dsh, '>=0.2.3-alpha.2 <0.4.0-0', 'engines.dsh 应覆盖 0.2.3-alpha.2 ~ 0.3.x')
+  assert.equal(pkg.dsh.compatibility.dsh, '0.3.0-alpha.1', 'compatibility.dsh 应指向当前实测的 DSH 版本')
+  assert.equal(pkg.dsh.compatibility.dshReleases['0.3.0-alpha.1'], 'compatible', '0.3.0-alpha.1 必须登记为 compatible')
+  // 逐版本登记表标 compatible 的版本都必须在 engines.dsh 范围内：0.2.3-alpha.1 只是历史登记，
+  // 引擎下限一直从 0.2.3-alpha.2 起，其余版本都必须被当前范围接受。
+  const covered = Object.keys(pkg.dsh.compatibility.dshReleases)
+    .filter((version) => pkg.dsh.compatibility.dshReleases[version] === 'compatible' && version !== '0.2.3-alpha.1')
+  assert.deepEqual(covered.sort(), ['0.2.3-alpha.2', '0.2.3-alpha.3', '0.2.3-alpha.4', '0.3.0-alpha.1'], '登记表与 engines.dsh 覆盖的版本不一致')
 }
 
 console.log('ok  all tests passed')

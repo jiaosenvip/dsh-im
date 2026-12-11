@@ -94,6 +94,30 @@ export function oneLine(text, max = 120) {
   return flat.length > max ? flat.slice(0, max - 1) + '…' : flat
 }
 
+/**
+ * 绑定到正在运行的会话后接续这一轮；返回 { late, cancel } 或 null（当时没在跑）。
+ * late 必须包在对象里返回：async 函数直接 return promise 会被调用方的 await 展开，
+ * /s 的回执就会一直压到这一轮跑完才发（2026-12-11 实测：/s 1 十多分钟没回执）。
+ */
+export async function startFollowTurn(im, chatKey, sessionId, trace = () => {}) {
+  const current = await im.state(sessionId).catch(() => undefined)
+  if (!current || current.running !== true) return null
+  const token = { cancelled: false }
+  const late = im.watchCurrentTurn(sessionId, {
+    isCancelled: () => token.cancelled || im.status(chatKey)?.sessionId !== sessionId,
+  }).then((result) => {
+    const reason = String(result?.reason ?? '')
+    const text = String(result?.text ?? '').trim()
+    trace({ event: 'follow-turn', chat: chatKey, sessionId, reason, chars: text.length })
+    if (token.cancelled) return ''
+    if (reason === 'ended' && text) return text
+    if (reason === 'ended-empty') return '（这一轮已结束，没有新的文字回复）'
+    if (reason === 'timeout') return '（这一轮超过 12 小时还没结束，可以发 /history 看进度）'
+    return ''
+  })
+  return { late, cancel: () => { token.cancelled = true } }
+}
+
 const PENDING_TURNS_MAX = 20
 const pendingTurnsFile = () => join(dataDir(), 'pending-turns.json')
 
@@ -150,29 +174,78 @@ function timeLabel(ms) {
   return new Date(ms).toLocaleString('zh-CN', { hour12: false })
 }
 
-/** /history 的总结视图：会话概况、近期话题与最近回复。 */
-export function historySummary({ title, running = false, queued = 0, messages = [] }) {
+/** 保留换行的截断：助手回复里的列表/标题别被压成一坨。 */
+export function clipText(text, max = 300) {
+  const flat = String(text ?? '')
+    .replace(/\r/g, '')
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim()
+  if (flat.length <= max) return flat
+  return flat.slice(0, Math.max(0, max - 1)) + '…'
+}
+
+/** 秒数说成人话：45 秒 / 3 分 20 秒 / 1 小时 5 分。 */
+export function humanDuration(seconds) {
+  const total = Math.max(0, Math.round(Number(seconds) || 0))
+  if (total < 60) return total + ' 秒'
+  const minutes = Math.floor(total / 60)
+  if (minutes < 60) return minutes + ' 分 ' + (total % 60) + ' 秒'
+  return Math.floor(minutes / 60) + ' 小时 ' + (minutes % 60) + ' 分'
+}
+
+function clockLabel(ms) {
+  if (typeof ms !== 'number') return ''
+  return new Date(ms).toLocaleTimeString('zh-CN', { hour12: false, hour: '2-digit', minute: '2-digit' })
+}
+
+/**
+ * /history 的总结视图：按「一轮用户消息 + 这一轮的助手结论」配对，给最近三轮的完整问答，
+ * 正在跑的轮次再补上已跑时长和刚做过的动作。只做本地摘要，不调模型，稳定不花钱。
+ */
+export function historySummary({ title, running = false, queued = 0, messages = [], model, percent, actions = [], maxTurns = 3, now = Date.now() }) {
   const lines = []
   if (title) lines.push('会话：' + title)
-  lines.push(running
-    ? '状态：进行中' + (queued > 0 ? ' · 排队 ' + queued + ' 条' : '') + '（本轮回复还没结束）'
-    : '状态：空闲')
+  // 一条用户消息开一轮，后面跟着的助手消息都算这一轮的过程/结论。
+  const rounds = []
+  for (const message of messages) {
+    if (message.role === '我') rounds.push({ ask: message, replies: [] })
+    else if (rounds.length) rounds[rounds.length - 1].replies.push(message)
+  }
+  const lastTurn = rounds[rounds.length - 1]
+  let elapsed = ''
+  if (running && typeof lastTurn?.ask?.time === 'number') {
+    elapsed = ' · 已跑 ' + humanDuration((now - lastTurn.ask.time) / 1000)
+  }
+  lines.push('状态：' + (running ? '进行中' + (queued > 0 ? ' · 排队 ' + queued + ' 条' : '') : '空闲') + elapsed)
+  if (model) lines.push('模型：' + model + (typeof percent === 'number' ? ' · 上下文 ' + percent + '%' : ''))
   if (!messages.length) {
     lines.push('消息：还没有对话记录')
     return lines.join('\n')
   }
-  const mine = messages.filter((message) => message.role === '我')
-  const assistant = messages.filter((message) => message.role === '助手')
+  const mine = messages.filter((message) => message.role === '我').length
+  const assistant = messages.filter((message) => message.role === '助手').length
   const lastTime = messages[messages.length - 1]?.time
-  const lastLabel = typeof lastTime === 'number'
-    ? new Date(lastTime).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false })
-    : undefined
-  lines.push('消息：最近共 ' + messages.length + ' 条（你 ' + mine.length + ' / 助手 ' + assistant.length + '）' + (lastLabel ? '· 最后活动 ' + lastLabel : ''))
-  const topics = mine.slice(-3).map((message) => oneLine(message.text, 40)).filter(Boolean)
-  if (topics.length) lines.push('近期话题：' + topics.join(' ｜ '))
-  const lastReply = assistant[assistant.length - 1]
-  if (lastReply) lines.push('最近回复：' + oneLine(lastReply.text, 160))
-  if (running) lines.push('进度：正在执行，结束后会自动把结果发过来。')
+  lines.push('消息：最近 ' + messages.length + ' 条（我 ' + mine + ' / 助手 ' + assistant + '）' + (typeof lastTime === 'number' ? ' · 最后活动 ' + clockLabel(lastTime) : ''))
+  // 本轮刚做过的动作（只有本次插件运行期间收集得到，重载后为空）。
+  const recentActions = actions.slice(-4).filter(Boolean)
+  if (running && recentActions.length) {
+    lines.push('', '本轮正在做：')
+    for (const action of recentActions) lines.push('  · ' + clipText(action, 100))
+  }
+  const limit = Math.max(1, Math.min(6, Number(maxTurns) || 3))
+  const recent = rounds.slice(-limit)
+  if (recent.length) {
+    lines.push('', '最近 ' + recent.length + ' 轮：')
+    recent.forEach((turn, index) => {
+      const at = clockLabel(turn.ask.time)
+      lines.push((index + 1) + ') ' + (at ? at + ' ' : '') + '你：' + clipText(turn.ask.text, 80))
+      const reply = turn.replies[turn.replies.length - 1]
+      if (reply) lines.push('   助手：' + clipText(reply.text, 300))
+      else if (running && turn === lastTurn) lines.push('   （还在跑，没有回复）')
+    })
+  }
+  if (running) lines.push('', '进度：正在执行，结束后会自动把结果发过来。')
   return lines.join('\n')
 }
 
@@ -584,6 +657,31 @@ export function apply(ctx) {
     return typeof title === 'string' && title.trim() ? title : '(无标题)'
   }
 
+  // /s 绑定到正在运行的会话后，这一轮结束要把结果补发回聊天。
+  // 用户紧接着又发消息时取消：那批结果由 ask() 自己回，避免同一段回复发两次。
+  const followCancels = new Map()
+
+  function cancelFollow(chatKey) {
+    const cancel = followCancels.get(chatKey)
+    if (!cancel) return
+    cancel()
+    followCancels.delete(chatKey)
+  }
+
+  /**
+   * 绑定到正在运行的会话后接续这一轮；返回 null 表示当时不在跑。
+   * 这里只 await 一次 state 查询，补发 promise 原样交给调用方当 late，绝不阻塞回执。
+   */
+  async function followRunningTurn(chatKey, sessionId) {
+    const started = await startFollowTurn(getHarness(), chatKey, sessionId, trace)
+    if (!started) return null
+    followCancels.set(chatKey, started.cancel)
+    started.late.finally(() => {
+      if (followCancels.get(chatKey) === started.cancel) followCancels.delete(chatKey)
+    }).catch(() => {})
+    return started
+  }
+
   /** /sessions：列会话；带序号时把当前聊天关联过去。 */
   async function sessionsText(chatKey, args) {
     const im = getHarness()
@@ -605,6 +703,8 @@ export function apply(ctx) {
     const index = Number(args)
     if (!Number.isInteger(index) || index < 1 || index > shown.length) return '没有第 ' + args + ' 个会话；先发 /s 看列表。'
     const target = shown[index - 1]
+    // 换绑会打断上一个会话的接续补发。
+    cancelFollow(chatKey)
     await im.bind(chatKey, target.sessionId)
     const iconResult = await ensureTitlePrefix(target.sessionId, channelOf(chatKey))
     const iconNote = iconResult === 'applied'
@@ -612,19 +712,31 @@ export function apply(ctx) {
       : iconResult === 'failed'
         ? '\n图标这次没加上（会话可能正在运行），后台每 60 秒会重试。'
         : '\n这个会话还没有标题，产生标题后会自动补上渠道图标。'
-    return ['已关联：' + oneLine(summaryTitle(target), 60), '会话：' + target.sessionId, '接下来的消息会发给它；/status 看模型与上下文，/history 看最近对话。' + iconNote].join('\n')
+    const follow = await followRunningTurn(chatKey, target.sessionId)
+    const followNote = follow ? '\n这一轮跑完后会把结果补发到这里；期间你发新消息会取消补发。' : ''
+    return {
+      content: ['已关联：' + oneLine(summaryTitle(target), 60), '会话：' + target.sessionId, '接下来的消息会发给它；/status 看模型与上下文，/history 看最近对话。' + iconNote + followNote].join('\n'),
+      ...(follow ? { late: follow.late } : {}),
+    }
   }
 
-  /** /history：会话总结 + 最近是否在跑。 */
-  async function historyText(chatKey) {
+  /** /history [轮数]：按轮次总结会话；正在跑的轮次带已跑时长和刚做过的动作。 */
+  async function historyText(chatKey, args) {
     const im = getHarness()
     const binding = im.status(chatKey)
     if (!binding) return '这个聊天还没有绑定会话；先发一条普通消息，或用 /s <序号> 选一个已有会话。'
-    const state = await im.state(binding.sessionId)
+    const requested = Number(args)
+    const maxTurns = Number.isInteger(requested) && requested > 0 ? Math.min(requested, 6) : 3
+    // 标题/模型/上下文都在 projections 里，一次取回，不要为标题再打一次网关。
+    const [state, projections] = await Promise.all([
+      im.state(binding.sessionId),
+      im.projections(binding.sessionId).catch(() => undefined),
+    ])
     const queued = Array.isArray(state?.queue) ? state.queue.length : 0
     let page
     try {
-      page = await im.history(binding.sessionId, { maxMessages: 40 })
+      // 一轮里夹着很多工具步骤，40 条常常只够一轮；给到 120 条，最近三轮才配得齐。
+      page = await im.history(binding.sessionId, { maxMessages: 120 })
     } catch (error) {
       return '读取会话失败：' + (error?.message ?? error)
     }
@@ -637,8 +749,18 @@ export function apply(ctx) {
         time: event.time,
       }))
       .filter((message) => message.role && message.text)
-    const title = await im.title(binding.sessionId).catch(() => undefined)
-    return historySummary({ title, running: state?.running === true, queued, messages })
+    const values = projectionValues(projections)
+    const title = typeof values.title === 'string' && values.title.trim() ? values.title : undefined
+    return historySummary({
+      title,
+      running: state?.running === true,
+      queued,
+      messages,
+      model: describeModel(values.modelSelection?.next ?? values.modelSelection?.lastUsed),
+      percent: contextPercent(values.contextPressure),
+      actions: state?.running === true ? im.progressOf(binding.sessionId) : [],
+      maxTurns,
+    })
   }
 
   async function statusText(chatKey) {
@@ -720,8 +842,9 @@ export function apply(ctx) {
     if (command.name === 'status') return statusText(chatKey)
     if (command.name === 'models') return modelsText(chatKey, command.args)
     if (command.name === 'sessions' || command.name === 's') return sessionsText(chatKey, command.args)
-    if (command.name === 'history') return historyText(chatKey)
+    if (command.name === 'history') return historyText(chatKey, command.args)
     if (command.name === 'new' || command.name === 'reset') {
+      cancelFollow(chatKey)
       const binding = await getHarness().newSession(chatKey)
       // 自动标题会被问候消息带成「（系统自动消息…」这类别扭文本，所以先写「新会话」占位。
       // 这是用户来源的 rename，DSH 会钉住标题；真实用户消息到达后 session.mjs 会调用
@@ -1196,6 +1319,8 @@ export function apply(ctx) {
     try {
       // 记录「这个聊天正在等回复」：插件热重载会杀掉内存里的等待者，新实例靠这条记录接手续发。
       if (!command) {
+        // 用户自己发消息了：绑定时挂的接续补发让位给本轮 ask，同一段回复不能发两次。
+        cancelFollow(chatKey)
         pendingToken = markPendingTurn({ chatKey, channel })
         inFlightChats.set(chatKey, (inFlightChats.get(chatKey) ?? 0) + 1)
       }

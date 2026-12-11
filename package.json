@@ -1,6 +1,6 @@
 {
   "name": "dsh-im",
-  "version": "0.11.4",
+  "version": "0.11.5",
   "private": true,
   "type": "module",
   "description": "把微信和企业微信接入 DSH：在聊天里直接与 agent 对话，配置页支持扫码登录、凭据与默认模型。",
@@ -40,12 +40,13 @@
       "patch": "./cordis.patch.yml"
     },
     "compatibility": {
-      "dsh": "0.2.3-alpha.2",
+      "dsh": "0.3.0-alpha.1",
       "dshReleases": {
         "0.2.3-alpha.1": "compatible",
         "0.2.3-alpha.2": "compatible",
         "0.2.3-alpha.3": "compatible",
-        "0.2.3-alpha.4": "compatible"
+        "0.2.3-alpha.4": "compatible",
+        "0.3.0-alpha.1": "compatible"
       },
       "profiles": [
         "desktop",
@@ -62,7 +63,7 @@
   },
   "engines": {
     "node": ">=22.19",
-    "dsh": "^0.2.3-alpha.2"
+    "dsh": ">=0.2.3-alpha.2 <0.4.0-0"
   },
   "dependencies": {
     "@wecom/aibot-node-sdk": "1.0.7",

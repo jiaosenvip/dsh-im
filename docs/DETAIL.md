@@ -14,6 +14,7 @@
 dsh plugin --profile desktop add "file:<插件目录>"
 ```
 
+- 要求 DSH `0.2.3-alpha.2` ~ `0.3.x`（`engines.dsh` 为 `>=0.2.3-alpha.2 <0.4.0-0`，`dsh.compatibility.dshReleases` 逐版本登记）；不在范围里的 DSH 会直接跳过这个插件，日志里是 `incompatible-version`。
 - 依赖 `@wecom/aibot-node-sdk`、`qrcode` 从当前 npm 源安装。
 - 装完在「插件」页确认 `dsh-im` 已启用；之后改代码需要重启 DSH，改配置不需要。
 
@@ -80,9 +81,9 @@ node bin/cli.mjs disable wecom
 | `/status` | 通道、会话、运行状态、模型、上下文占用、累计 token、工作区、Preset、忙碌发送方式 |
 | `/models` | 列出可用模型（★ 标当前） |
 | `/models <序号>` 或 `/models <provider/model>` | 切换当前会话的模型 |
-| `/history` | 会话总结：状态、消息统计、近期话题、最近回复 |
+| `/history` | 会话总结：状态与已跑时长、模型/上下文、最近三轮完整问答（每轮助手结论最多 300 字）、正在跑时的本轮动作 |
 | `/sessions` 或 `/s` | 列出会话（序号、标题、id、更新时间、是否运行） |
-| `/s <序号>` 或 `/sessions <序号>` | 把当前聊天关联到该会话 |
+| `/s <序号>` 或 `/sessions <序号>` | 把当前聊天关联到该会话；该会话正在跑时，这一轮结束会把结果补发到聊天（期间发新消息、换绑或 `/new` 都会取消补发） |
 | `/new`（`/reset` 同义） | 新开一个会话并重新绑定，标题固定为「新会话」；随后 AI 自动回一句确认语（`newSessionGreeting: false` 可关） |
 | `/file <路径>`（`/sendfile` 同义） | 把工作区内的文件发到当前聊天 |
 | `/restart`（`/reboot` 同义） | 重启 DSH，完成后在聊天里回一条消息 |
