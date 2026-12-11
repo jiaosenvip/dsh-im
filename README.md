@@ -4,21 +4,21 @@
 
 零构建产物，只用两个运行时依赖（`@wecom/aibot-node-sdk`、`qrcode`）。
 
-> 当前版本 **0.11.5** · 适配 DSH **0.2.3-alpha.1 ~ 0.3.0-alpha.1**（已在 0.3.0-alpha.1 上实测）· Node.js **≥ 22.19**
+> 当前版本 **0.11.6** · 不限制 DSH 版本（已测试 **0.2.3-alpha.1 ~ 0.3.0-alpha.1**）· Node.js **≥ 22.19**
 
 ## 兼容性
 
 | 项目 | 要求 | 说明 |
 |---|---|---|
-| DSH | `0.2.3-alpha.1` ~ `0.3.0-alpha.1` | `package.json` 的 `dsh.compatibility.dshReleases` 逐版本标注；`engines.dsh` 为 `>=0.2.3-alpha.2 <0.4.0-0`，预发布版本同样参与范围匹配 |
+| DSH | 不限（不声明 `engines.dsh`） | 只在 `dsh.compatibility.dshReleases` 里记录**已测试**的版本（`0.2.3-alpha.1` ~ `0.3.0-alpha.1`），它只是说明，不是加载门槛：DSH 升到清单外的版本也照常加载 |
 | Node.js | `>= 22.19` | 见 `engines.node` |
 | Profile | `desktop`、`web` | 需要宿主提供 `typertGateway`、`connection`、`webServer`；没有 `webServer` 时只是配置页不可用，消息通道照常工作 |
 
 DSH 0.2.3-alpha.4 把模型目录从 `session/modelCatalog` 搬到了 `models/catalog`（`ModelController`）；0.3.0-alpha.1 彻底不再导出 `session/modelCatalog`。插件从 0.11.1 起先走新入口，宿主回报「端点不存在」时才自动回落旧入口，所以在 `0.2.3-alpha.1` ~ `0.3.0-alpha.1` 上都不需要改配置；配置页的「默认模型」下拉、聊天里的 `/models`、模型异常自动切换共用同一份模型目录。
 
-0.3.0-alpha.1 的破坏性变更已逐项核对：`sessionActivities` 改名 `sessionPanelActivities`、投影缓存读取门面（`cachedPredecessorTitle`）与 `evaluateState` 删除、模型目录端点收敛到 `models/catalog`、`connection.createPeer({ principal, interactions })` 签名不变。插件只用到 `slots`、`models/catalog` 与 `session` 命名空间的 `create/state/events/projections/rename/list/prompt/selectModel`，以及自带降级的 `sessionTitle`/`sessions` 服务，因此 0.11.5 只需放宽 `engines.dsh` 并实测，无需改业务代码。
+0.3.0-alpha.1 的破坏性变更已逐项核对：`sessionActivities` 改名 `sessionPanelActivities`、投影缓存读取门面（`cachedPredecessorTitle`）与 `evaluateState` 删除、模型目录端点收敛到 `models/catalog`、`connection.createPeer({ principal, interactions })` 签名不变。插件只用到 `slots`、`models/catalog` 与 `session` 命名空间的 `create/state/events/projections/rename/list/prompt/selectModel`，以及自带降级的 `sessionTitle`/`sessions` 服务，因此 0.11.6 无需改业务代码；同时不再声明 `engines.dsh`，以后 DSH 升级不需要再改版本范围，只需在 `dshReleases` 里追加实测结果。
 
-升级 DSH 后如果模型列表为空或提示加载失败，先看 `~/.dsh/integrations/dsh-im/host-events.jsonl` 最新的 `catalog` / `catalog-error` 记录，再对照上表的适配范围。
+升级 DSH 后如果模型列表为空或提示加载失败，先看 `~/.dsh/integrations/dsh-im/host-events.jsonl` 最新的 `catalog` / `catalog-error` 记录，再对照上表的已测试版本（清单外的新版本先实测，再补进 `dshReleases`）。
 
 ## 工作原理
 
@@ -166,6 +166,7 @@ node test/check.mjs
 
 ## 版本记录
 
+- **0.11.6**：去掉 `engines.dsh` 版本限制——DSH 的版本门槛会让整个插件在升级后被整块跳过（0.11.4 就是这么被 0.3.0-alpha.1 拒掉的）。现在只在 `dsh.compatibility.dshReleases` 里记录已测试的版本（目前 `0.2.3-alpha.1` ~ `0.3.0-alpha.1`），不参与加载判定，DSH 升级后无需再改范围。
 - **0.11.5**：适配 DSH 0.3.0-alpha.1（`engines.dsh` 从 `^0.2.3-alpha.2` 放宽为 `>=0.2.3-alpha.2 <0.4.0-0`，`dsh.compatibility` 与 `dshReleases` 登记 0.3.0-alpha.1）；逐项核对 0.3.0-alpha.1 的破坏性变更后确认业务代码无需修改。同版本还包含两项聊天体验改进：`/history` 改为按轮次输出最近三轮完整问答（`/history 5` 可指定轮数，上限 6，并显示已跑时长、模型与上下文占用、本轮正在做的动作）；`/s` 绑定到正在运行的会话时，这一轮结束后把结果补发到聊天（期间发新消息、换绑或 `/new` 会取消补发），且 `/s` 回执不再被补发阻塞。
 - **0.11.4**：可靠性修复（2026-12-09 排查）：分段发送失败时记录已发进度，微信/企微补投只发剩余部分，不再整段重发；超时占位后 pending 记录保留到真回复送达（重载可接管）；queue 模式等新一轮 turn/start 再收回复，避免接住上一轮尾巴；模型异常结束（turn-error）只切模型不重发原文；企微失败回复进 outbox 并每 60 秒巡检补投；realpath 校验失败直接拒绝发送。文件链接支持括号文件名、markdown title、%20；围栏按开启长度与列表缩进解析；Windows 路径大小写统一。企微凭据 UI 支持只换 Secret，掩码不再被当真实 Bot ID 写回；sessions.json/config.json 损坏先备份再用默认值；CLI 版本改为读取 package.json。新增 4 组回归测试。
 - **0.11.3**：修复「成果只写成 markdown 链接时，微信/企微里收到一条打不开的本地路径」：新增通道侧兜底 `src/filelinks.mjs`，把指向允许目录内真实文件的 `[名字](绝对路径)` 自动转成文件消息（校验真实路径、扩展名白名单、单文件 50MB、单轮上限与去重；围栏代码块和行内代码里的示例不处理），正文里的链接替换成名字；同时清理行内残留的 `[[file:...]]` 并转成附件，用户侧不再出现 `[[]]` 标记。补 6 组回归用例。

@@ -14,7 +14,7 @@
 dsh plugin --profile desktop add "file:<插件目录>"
 ```
 
-- 要求 DSH `0.2.3-alpha.2` ~ `0.3.x`（`engines.dsh` 为 `>=0.2.3-alpha.2 <0.4.0-0`，`dsh.compatibility.dshReleases` 逐版本登记）；不在范围里的 DSH 会直接跳过这个插件，日志里是 `incompatible-version`。
+- 不限制 DSH 版本：`package.json` 不声明 `engines.dsh`，宿主不会按版本跳过插件；已测试的版本记在 `dsh.compatibility.dshReleases`（目前 `0.2.3-alpha.1` ~ `0.3.0-alpha.1`），仅作说明。
 - 依赖 `@wecom/aibot-node-sdk`、`qrcode` 从当前 npm 源安装。
 - 装完在「插件」页确认 `dsh-im` 已启用；之后改代码需要重启 DSH，改配置不需要。
 

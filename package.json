@@ -1,6 +1,6 @@
 {
   "name": "dsh-im",
-  "version": "0.11.5",
+  "version": "0.11.6",
   "private": true,
   "type": "module",
   "description": "把微信和企业微信接入 DSH：在聊天里直接与 agent 对话，配置页支持扫码登录、凭据与默认模型。",
@@ -62,8 +62,7 @@
     }
   },
   "engines": {
-    "node": ">=22.19",
-    "dsh": ">=0.2.3-alpha.2 <0.4.0-0"
+    "node": ">=22.19"
   },
   "dependencies": {
     "@wecom/aibot-node-sdk": "1.0.7",

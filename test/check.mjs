@@ -816,16 +816,13 @@ console.log('progress  route=' + route + ' slots=' + registrations.map((r) => r.
   const cli = readFileSync(new URL('../bin/cli.mjs', import.meta.url), 'utf8')
   assert.ok(cli.includes("require('../package.json').version"), 'CLI 版本应读取 package.json')
   assert.equal(pkg.name, 'dsh-im')
-  // 兼容声明：DSH 拒绝加载插件时先看 engines.dsh；范围写窄了（例如漏掉新版）插件会被整块跳过。
-  // 实测版本必须登记在 compatibility.dshReleases，且 engines.dsh 必须覆盖到它。
-  assert.equal(pkg.engines.dsh, '>=0.2.3-alpha.2 <0.4.0-0', 'engines.dsh 应覆盖 0.2.3-alpha.2 ~ 0.3.x')
-  assert.equal(pkg.dsh.compatibility.dsh, '0.3.0-alpha.1', 'compatibility.dsh 应指向当前实测的 DSH 版本')
-  assert.equal(pkg.dsh.compatibility.dshReleases['0.3.0-alpha.1'], 'compatible', '0.3.0-alpha.1 必须登记为 compatible')
-  // 逐版本登记表标 compatible 的版本都必须在 engines.dsh 范围内：0.2.3-alpha.1 只是历史登记，
-  // 引擎下限一直从 0.2.3-alpha.2 起，其余版本都必须被当前范围接受。
-  const covered = Object.keys(pkg.dsh.compatibility.dshReleases)
-    .filter((version) => pkg.dsh.compatibility.dshReleases[version] === 'compatible' && version !== '0.2.3-alpha.1')
-  assert.deepEqual(covered.sort(), ['0.2.3-alpha.2', '0.2.3-alpha.3', '0.2.3-alpha.4', '0.3.0-alpha.1'], '登记表与 engines.dsh 覆盖的版本不一致')
+  // 不声明 engines.dsh：版本门槛会让整个插件在 DSH 升级后被跳过（0.11.4 被 0.3.0-alpha.1 拒掉就是这么来的）。
+  // 已测试的版本只记在 compatibility.dshReleases，作为说明，不参与加载判定。
+  assert.equal(pkg.engines.dsh, undefined, '不该再声明 engines.dsh 版本范围')
+  assert.equal(pkg.engines.node, '>=22.19')
+  assert.equal(pkg.dsh.compatibility.dsh, '0.3.0-alpha.1', 'compatibility.dsh 应指向最近实测的 DSH 版本')
+  assert.deepEqual(Object.keys(pkg.dsh.compatibility.dshReleases).sort(), ['0.2.3-alpha.1', '0.2.3-alpha.2', '0.2.3-alpha.3', '0.2.3-alpha.4', '0.3.0-alpha.1'], '已测试版本清单被改动')
+  assert.ok(Object.values(pkg.dsh.compatibility.dshReleases).every((state) => state === 'compatible'), '登记表只记录实测通过的版本')
 }
 
 console.log('ok  all tests passed')
